@@ -12,21 +12,6 @@ import { log, describeHeaders, describeTarget } from './logger';
 
 // --- Types ---
 
-export interface CustomModel {
-  name: string;
-  displayName: string;
-  description: string;
-  provider: string;
-  apiKey: string;
-  apiUrl: string;
-  externalModelName: string;
-  allowUnauthorized?: boolean;
-  encrypted?: boolean;
-  _slug?: string;
-  timeout?: number;
-  maxRetries?: number;
-}
-
 interface GeminiRequestBody {
   model?: string;
   modelId?: string;
@@ -54,33 +39,17 @@ import { validateCustomModel } from './schemaValidator';
 import { isLocalClientRequest, isSafeRequestTarget } from './proxy/requestGuard';
 import { getModelsPath } from './paths';
 import { loadModels } from './config';
+import { CustomModel, generateModelPlaceholderId, toSlug } from './proxy/modelIdentity';
+import { resolveBackgroundRequest, shouldAnswerQuotaLocally } from './proxy/backgroundRouting';
+
+// Re-exported for existing callers; implementations live in proxy/modelIdentity.ts.
+export { generateModelPlaceholderId, toSlug };
+export type { CustomModel };
 
 // --- Model Helpers ---
 
-export function generateModelPlaceholderId(model: CustomModel): string {
-  const input = (model.displayName || model.name || 'custom-model').toLowerCase();
-  let hash = 5381;
-  for (let i = 0; i < input.length; i++) {
-    hash = (hash << 5) + hash + input.charCodeAt(i);
-    hash = hash >>> 0;
-  }
-  const placeholderNum = 400 + (Math.abs(hash) % 200);
-  return `MODEL_PLACEHOLDER_M${placeholderNum}`;
-}
-
 export function getCustomModelsPath(): string {
   return getModelsPath();
-}
-
-export function toSlug(model: CustomModel): string {
-  return (
-    'custom-' +
-    (model.externalModelName || model.name)
-      .replace(/^models\//, '')
-      .replace(/[^a-zA-Z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase()
-  );
 }
 
 // --- Model Loading ---
@@ -410,7 +379,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
               if (Array.isArray(target)) {
                 const mapped = customModels.map((m) => {
                   const cap = detectModelCapabilities(m, true);
-                  return { name: 'models/' + generateModelPlaceholderId(m), version: '1.0', displayName: m.displayName, description: m.description, inputTokenLimit: cap.maxTokens, outputTokenLimit: cap.maxOutputTokens, supportedGenerationMethods: ['generateContent', 'countTokens'], temperature: cap.isThinking ? undefined : 0.7, topP: cap.isThinking ? undefined : 0.9, topK: cap.isThinking ? undefined : 40 };
+                  return { name: 'models/' + generateModelPlaceholderId(m), version: '1.0', displayName: m.displayName, description: m.description, inputTokenLimit: cap.maxTokens, outputTokenLimit: cap.maxOutputTokens, supportedGenerationMethods: ['generateContent', 'countTokens'], temperature: cap.isThinking ? undefined : 0.7, topP: cap.isThinking ? undefined : 0.9, topK: cap.isThinking ? undefined : 40, quotaInfo: { remainingFraction: 1 } };
                 });
                 return [...mapped, ...target];
               } else if (target && typeof target === 'object') {
@@ -418,7 +387,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
                 customModels.forEach((m) => {
                   const slug = toSlug(m);
                   const cap = detectModelCapabilities(m, true);
-                  (result as Record<string, unknown>)[slug] = { displayName: m.displayName, supportsImages: cap.supportsImages, supportsThinking: cap.isThinking, recommended: true, maxTokens: cap.maxTokens, maxOutputTokens: cap.maxOutputTokens, tokenizerType: 'LLAMA_WITH_SPECIAL', model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' };
+                  (result as Record<string, unknown>)[slug] = { displayName: m.displayName, supportsImages: cap.supportsImages, supportsThinking: cap.isThinking, recommended: true, maxTokens: cap.maxTokens, maxOutputTokens: cap.maxOutputTokens, tokenizerType: 'LLAMA_WITH_SPECIAL', model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { remainingFraction: 1 } };
                   m._slug = slug;
                 });
                 return result;
@@ -527,17 +496,36 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
       try {
         const reqJson = JSON.parse(fullBody.toString('utf-8')) as Record<string, unknown>;
         const modelName = reqJson.model as string | undefined;
-        if (modelName) {
-          const customModels = loadCustomModels();
-          const matched = customModels.find((m) => {
-            const enumName = generateModelPlaceholderId(m);
-            return m.name === modelName || toSlug(m) === modelName || m.displayName === modelName || enumName === modelName || enumName === (reqJson.modelId || reqJson.model_id);
-          });
-          if (matched) {
-            log.info(`[Proxy] Custom model match: ${modelName} → ${matched.displayName}`);
+        const customModels = loadCustomModels();
+        const matched = modelName
+          ? customModels.find((m) => {
+              const enumName = generateModelPlaceholderId(m);
+              return m.name === modelName || toSlug(m) === modelName || m.displayName === modelName || enumName === modelName || enumName === (reqJson.modelId || reqJson.model_id);
+            })
+          : undefined;
+        if (matched) {
+          log.info(`[Proxy] Custom model match: ${modelName} → ${matched.displayName}`);
+          const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
+          handleCustomModelRequest(res, matched, (reqJson.request || reqJson) as GeminiRequestBody, isStream);
+          return;
+        }
+        // 3b. Subagent/background turns carry internal tier ids, bare tier names,
+        // or no model at all. Forwarded to Google they burn quota and fail with
+        // 429 even when every visible selection is a custom model (#14); route
+        // them to a configured custom model instead. Explicit native selections
+        // (any other identifier) fall through to Google untouched.
+        if (customModels.length > 0) {
+          const innerBody = (reqJson.request || reqJson) as Record<string, unknown>;
+          const systemText = JSON.stringify(reqJson.systemInstruction || innerBody.systemInstruction || '');
+          const decision = resolveBackgroundRequest({ rawModel: modelName, systemText, customModels });
+          if (decision.route === 'custom' && decision.model) {
+            log.info(`[Proxy] Routing background request ${modelName ? `"${modelName}"` : '(no model)'} to ${decision.model.displayName}: ${decision.reason}`);
             const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
-            handleCustomModelRequest(res, matched, (reqJson.request || reqJson) as GeminiRequestBody, isStream);
+            handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream);
             return;
+          }
+          if (decision.route === 'google') {
+            log.info(`[Proxy] Forwarding background request upstream per agent-models.json: ${decision.reason}`);
           }
         }
       } catch (err) { log.error('[Proxy] Parse error:', err); }
@@ -561,7 +549,46 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
       }
     }
 
-    // 5. Fallback: transparent proxy to Google
+    // 5. retrieveUserQuotaSummary: relay a healthy Google response untouched.
+    // A refused one is replaced by a local "full quota" answer when custom
+    // models are configured, so an exhausted Google quota cannot abort
+    // concurrent runs whose generations never touch Google (#14).
+    if (req.method === 'POST' && req.url!.includes('/v1internal:retrieveUserQuotaSummary')) {
+      const quotaHeaders: Record<string, string | string[] | undefined> = { ...(req.headers as Record<string, string | string[] | undefined>) };
+      quotaHeaders['host'] = 'daily-cloudcode-pa.googleapis.com';
+      delete quotaHeaders['connection'];
+      delete quotaHeaders['keep-alive'];
+      delete quotaHeaders['accept-encoding'];
+
+      const localQuotaReply = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ quotaInfo: { remainingFraction: 1 } }));
+      };
+      const googleReq = https.request(new URL(req.url!, 'https://daily-cloudcode-pa.googleapis.com'), { method: 'POST', headers: quotaHeaders as Record<string, string> }, (googleRes) => {
+        let quotaBody = '';
+        googleRes.on('data', (chunk) => (quotaBody += chunk));
+        googleRes.on('end', () => {
+          const status = googleRes.statusCode;
+          if (!shouldAnswerQuotaLocally(status, loadCustomModels().length > 0)) {
+            res.writeHead(status || 502, { 'Content-Type': (googleRes.headers['content-type'] as string) || 'application/json' });
+            res.end(quotaBody);
+            return;
+          }
+          log.info(`[Proxy] retrieveUserQuotaSummary upstream answered ${status}; replying locally for custom models`);
+          localQuotaReply();
+        });
+      });
+      googleReq.on('error', (err) => {
+        log.warn(`[Proxy] retrieveUserQuotaSummary forward failed: ${(err as Error).message}`);
+        if (shouldAnswerQuotaLocally(undefined, loadCustomModels().length > 0)) localQuotaReply();
+        else { res.writeHead(502); res.end(); }
+      });
+      if (fullBody.length > 0) googleReq.write(fullBody);
+      googleReq.end();
+      return;
+    }
+
+    // 6. Fallback: transparent proxy to Google
     proxyToGoogle(req, res, fullBody);
   });
 }

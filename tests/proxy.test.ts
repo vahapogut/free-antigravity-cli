@@ -9,8 +9,9 @@ jest.mock('https', () => {
   return {
     ...originalHttps,
     request: jest.fn((url: any, options: any, callback?: any) => {
-      const mockResponse = {
-        statusCode: 200,
+      const mockResponse: any = {
+        // Tests can force an upstream failure by setting this before the request.
+        statusCode: (globalThis as any).__mockUpstreamStatus || 200,
         headers: { 'content-type': 'application/json' },
         on: (event: string, handler: any) => {
           if (event === 'data') {
@@ -19,7 +20,15 @@ jest.mock('https', () => {
           if (event === 'end') {
             setImmediate(() => handler());
           }
-        }
+        },
+        // proxyToGoogle pipes the upstream response straight to the client.
+        pipe: (dest: any) => {
+          setImmediate(() => {
+            dest.write(Buffer.from(JSON.stringify({ models: [] })));
+            dest.end();
+          });
+          return dest;
+        },
       };
       if (callback) {
         setImmediate(() => callback(mockResponse));
@@ -37,6 +46,9 @@ jest.mock('https', () => {
 
 import { startProxy, stopProxy } from '../src/proxy';
 import { stopCleanupInterval } from '../src/proxy/shared';
+import * as https from 'https';
+
+const upstreamRequests = () => (https.request as unknown as jest.Mock).mock.calls.map((call) => String(call[0]));
 
 describe('Proxy Server Integration', () => {
   let request: any;
@@ -82,6 +94,66 @@ describe('Proxy Server Integration', () => {
     const models = res.body.models || [];
     const customExists = models.some((m: any) => m.displayName === 'Custom Test Model');
     expect(customExists).toBe(true);
+    // Injected entries carry quotaInfo so concurrent runs are not aborted client-side (#14).
+    const injected = models.find((m: any) => m.displayName === 'Custom Test Model');
+    expect(injected.quotaInfo).toEqual({ remainingFraction: 1 });
+  });
+
+  // Subagent/background turns arrive with internal tier ids, bare tiers, or no model.
+  // Forwarded to Google they burn quota and fail with 429 even on custom-model setups (#14).
+  describe('background/subagent routing', () => {
+    const generationBody = { request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } };
+
+    beforeEach(() => {
+      (https.request as unknown as jest.Mock).mockClear();
+      delete (globalThis as any).__mockUpstreamStatus;
+    });
+
+    test('routes an internal tiered id to the configured custom model, never to Google', async () => {
+      const res = await request
+        .post('/v1internal:streamGenerateContent?alt=sse')
+        .send({ model: 'gemini-4-hydrogen-tiered-high', ...generationBody });
+      expect(res.status).toBe(200);
+      const urls = upstreamRequests();
+      expect(urls.some((u) => u.includes('googleapis.com'))).toBe(false);
+      expect(urls.some((u) => u.includes('api.openai.com'))).toBe(true);
+    });
+
+    test('routes a model-less background request to the configured custom model', async () => {
+      const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(generationBody);
+      expect(res.status).toBe(200);
+      const urls = upstreamRequests();
+      expect(urls.some((u) => u.includes('googleapis.com'))).toBe(false);
+      expect(urls.some((u) => u.includes('api.openai.com'))).toBe(true);
+    });
+
+    test('still forwards an explicit native Gemini selection to Google', async () => {
+      const res = await request
+        .post('/v1internal:streamGenerateContent?alt=sse')
+        .send({ model: 'gemini-3-pro', ...generationBody });
+      expect(res.status).toBe(200);
+      expect(upstreamRequests().some((u) => u.includes('googleapis.com'))).toBe(true);
+    });
+  });
+
+  describe('retrieveUserQuotaSummary', () => {
+    beforeEach(() => {
+      (https.request as unknown as jest.Mock).mockClear();
+      delete (globalThis as any).__mockUpstreamStatus;
+    });
+
+    test('relays a healthy upstream response untouched', async () => {
+      const res = await request.post('/v1internal:retrieveUserQuotaSummary').send({});
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ models: [] });
+    });
+
+    test('answers locally when upstream refuses, so custom-model runs are not blocked', async () => {
+      (globalThis as any).__mockUpstreamStatus = 429;
+      const res = await request.post('/v1internal:retrieveUserQuotaSummary').send({});
+      expect(res.status).toBe(200);
+      expect(res.body.quotaInfo).toEqual({ remainingFraction: 1 });
+    });
   });
 
   test('verbose logging never prints credentials', async () => {

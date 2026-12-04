@@ -8,11 +8,7 @@ import { log } from '../../logger';
 import {
   fixParamTypes,
   fixNumericSchemaKeywords,
-  translateToolCallToNative,
   formatTranslatedResponse,
-  normalizeToolArgs,
-  ToolCallArgs,
-  TranslatedCallInfo,
 } from './utils';
 import {
   modelToolCallIds,
@@ -399,33 +395,25 @@ export function mapOpenAIToGemini(openAiRes: OpenAIResponse, modelName: string):
 
   if (choice?.message?.tool_calls && choice.message.tool_calls.length > 0) {
     const parts: GeminiPart[] = choice.message.tool_calls.map((tc) => {
-      let args: ToolCallArgs;
+      let args: Record<string, unknown>;
       try {
         args =
           typeof tc.function.arguments === 'string'
             ? JSON.parse(tc.function.arguments)
-            : (tc.function.arguments as unknown as ToolCallArgs);
+            : (tc.function.arguments as unknown as Record<string, unknown>);
       } catch (e) {
         log.debug('[OpenAI] Tool call args parse fallback:', (e as Error).message);
         args = {};
       }
-      args = normalizeToolArgs(tc.function.name, args) as ToolCallArgs;
       const modelTCIds = modelToolCallIds.get(modelName) || {};
       modelTCIds[tc.function.name] = tc.id;
       modelToolCallIds.set(modelName, modelTCIds);
       touchStateTimestamp(stateTimestamps.toolCallIds, modelName);
-      const translated = translateToolCallToNative(tc.function.name, args);
-      if (translated.name !== tc.function.name) {
-        translated.args = normalizeToolArgs(translated.name, translated.args) as Record<string, unknown>;
-        translatedToolCalls.set(tc.id, {
-          originalName: tc.function.name,
-          translatedName: translated.name,
-          cmd: args.CommandLine || '',
-          cwd: args.Cwd || '',
-        });
-        touchStateTimestamp(stateTimestamps.translatedCalls, tc.id);
-      }
-      return { functionCall: { name: translated.name, args: translated.args as Record<string, unknown>, id: tc.id } };
+
+      // The model receives agy's real tool schemas and follows them, so its args are passed through
+      // unchanged. Legacy normalization (AbsolutePath aliases, run_command -> view_file/grep_search)
+      // targets tools that agy >= 1.4 no longer exposes and makes agy reject the call (#14).
+      return { functionCall: { name: tc.function.name, args, id: tc.id } };
     });
     return {
       candidates: [{ content: { parts, role: 'model' }, finishReason: 'TOOL_CALL', index: 0 }],
@@ -440,11 +428,10 @@ export function mapOpenAIToGemini(openAiRes: OpenAIResponse, modelName: string):
   const text = choice?.message?.content || '';
   const dsml = parseDSMLToolCalls(text);
   if (dsml && dsml.functionCalls.length > 0) {
-    const parts: GeminiPart[] = dsml.functionCalls.map((fc) => {
-      const na = normalizeToolArgs(fc.name, fc.args);
-      const tr = translateToolCallToNative(fc.name, na);
-      return { functionCall: { name: tr.name, args: tr.args as Record<string, unknown> } };
-    });
+    // Passed through unchanged; see mapOpenAIToGemini.
+    const parts: GeminiPart[] = dsml.functionCalls.map((fc) => ({
+      functionCall: { name: fc.name, args: fc.args },
+    }));
     if (dsml.cleanText) parts.unshift({ text: dsml.cleanText });
     return {
       candidates: [{ content: { parts, role: 'model' }, finishReason: 'TOOL_CALL', index: 0 }],
@@ -505,11 +492,10 @@ export function mapOpenAIChunkToGemini(chunk: OpenAIResponse, modelName: string)
 
   const dsml = parseDSMLToolCalls(context.accumulatedText);
   if (dsml && dsml.functionCalls.length > 0) {
-    const parts: GeminiPart[] = dsml.functionCalls.map((fc) => {
-      const na = normalizeToolArgs(fc.name, fc.args);
-      const tr = translateToolCallToNative(fc.name, na);
-      return { functionCall: { name: tr.name, args: tr.args as Record<string, unknown> } };
-    });
+    // Passed through unchanged; see mapOpenAIToGemini.
+    const parts: GeminiPart[] = dsml.functionCalls.map((fc) => ({
+      functionCall: { name: fc.name, args: fc.args },
+    }));
     context.accumulatedText = '';
     return { content: { parts, role: 'model' }, finishReason: 'TOOL_CALL', index: 0 };
   }
@@ -520,28 +506,18 @@ export function mapOpenAIChunkToGemini(chunk: OpenAIResponse, modelName: string)
     const pendingToolCalls = Object.values(context.toolCalls).filter((tc) => tc.name && tc.arguments);
     if (pendingToolCalls.length > 0) {
       const parts: GeminiPart[] = pendingToolCalls.map((tc) => {
-        let args: ToolCallArgs = {};
+        let args: Record<string, unknown> = {};
         try {
           args = JSON.parse(tc.arguments);
         } catch (_e) {
           args = {};
         }
-        args = normalizeToolArgs(tc.name, args) as ToolCallArgs;
         const modelTCIds = modelToolCallIds.get(modelName) || {};
         modelTCIds[tc.name] = tc.id;
         modelToolCallIds.set(modelName, modelTCIds);
         touchStateTimestamp(stateTimestamps.toolCallIds, modelName);
-        const translated = translateToolCallToNative(tc.name, args);
-        if (translated.name !== tc.name) {
-          translatedToolCalls.set(tc.id, {
-            originalName: tc.name,
-            translatedName: translated.name,
-            cmd: args.CommandLine || '',
-            cwd: args.Cwd || '',
-          });
-          touchStateTimestamp(stateTimestamps.translatedCalls, tc.id);
-        }
-        return { functionCall: { name: translated.name, args: translated.args as Record<string, unknown>, id: tc.id } };
+        // Passed through unchanged; see mapOpenAIToGemini.
+        return { functionCall: { name: tc.name, args, id: tc.id } };
       });
       activeStreamContexts.delete(streamId);
       return { content: { parts, role: 'model' }, finishReason: 'TOOL_CALL', index: 0 };
@@ -550,11 +526,10 @@ export function mapOpenAIChunkToGemini(chunk: OpenAIResponse, modelName: string)
     if (context.accumulatedText) {
       const dsml2 = parseDSMLToolCalls(context.accumulatedText);
       if (dsml2 && dsml2.functionCalls.length > 0) {
-        const parts: GeminiPart[] = dsml2.functionCalls.map((fc) => {
-          const na = normalizeToolArgs(fc.name, fc.args);
-          const tr = translateToolCallToNative(fc.name, na);
-          return { functionCall: { name: tr.name, args: tr.args as Record<string, unknown> } };
-        });
+        // Passed through unchanged; see mapOpenAIToGemini.
+        const parts: GeminiPart[] = dsml2.functionCalls.map((fc) => ({
+          functionCall: { name: fc.name, args: fc.args },
+        }));
         if (dsml2.cleanText) parts.unshift({ text: dsml2.cleanText });
         activeStreamContexts.delete(streamId);
         return { content: { parts, role: 'model' }, finishReason: 'TOOL_CALL', index: 0 };
@@ -567,30 +542,19 @@ export function mapOpenAIChunkToGemini(chunk: OpenAIResponse, modelName: string)
   // Only emit tool calls when finishReason signals completion (args are fully accumulated)
   if (finishReason === 'tool_calls') {
     const parts: GeminiPart[] = Object.values(context.toolCalls).map((tc) => {
-      let args: ToolCallArgs = {};
+      let args: Record<string, unknown> = {};
       try {
         args = JSON.parse(tc.arguments);
       } catch (e) {
         log.debug('[OpenAI] Stream tool args parse fallback:', (e as Error).message);
         args = {};
       }
-      args = normalizeToolArgs(tc.name, args) as ToolCallArgs;
       const modelTCIds = modelToolCallIds.get(modelName) || {};
       modelTCIds[tc.name] = tc.id;
       modelToolCallIds.set(modelName, modelTCIds);
       touchStateTimestamp(stateTimestamps.toolCallIds, modelName);
-      const translated = translateToolCallToNative(tc.name, args);
-      if (translated.name !== tc.name) {
-        translated.args = normalizeToolArgs(translated.name, translated.args) as Record<string, unknown>;
-        translatedToolCalls.set(tc.id, {
-          originalName: tc.name,
-          translatedName: translated.name,
-          cmd: args.CommandLine || '',
-          cwd: args.Cwd || '',
-        });
-        touchStateTimestamp(stateTimestamps.translatedCalls, tc.id);
-      }
-      return { functionCall: { name: translated.name, args: translated.args as Record<string, unknown>, id: tc.id } };
+      // Passed through unchanged; see mapOpenAIToGemini.
+      return { functionCall: { name: tc.name, args, id: tc.id } };
     });
     activeStreamContexts.delete(streamId);
     return { content: { parts, role: 'model' }, finishReason: 'TOOL_CALL', index: 0 };
