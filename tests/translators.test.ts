@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { mapGeminiToOpenAI, mapOpenAIToGemini } from '../src/proxy/translators/openai';
+import { mapGeminiToOpenAI, mapOpenAIToGemini, mapOpenAIChunkToGemini } from '../src/proxy/translators/openai';
 import {
   mapGeminiToAnthropic,
   mapAnthropicToGemini,
@@ -71,6 +71,71 @@ describe('OpenAI Translator', () => {
     expect(parameters.required).toEqual(['Message']);
     // The request agy sent is not changed.
     expect(declaration.parameters.properties.Message.minLength).toBe('1');
+  });
+});
+
+describe('OpenAI tool calls', () => {
+  // agy >= 1.5 validates tool args strictly against its own schemas (#14): the proxy must not
+  // inject legacy parameters (AbsolutePath) into read_file/search_web/invoke_subagent calls.
+  test('mapOpenAIToGemini passes tool-call args through unchanged', () => {
+    const res = {
+      choices: [
+        {
+          message: {
+            content: null,
+            tool_calls: [
+              { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ Path: '/tmp/a.txt' }) } },
+              { id: 'call_2', type: 'function', function: { name: 'search_web', arguments: JSON.stringify({ query: 'free antigravity cli github.com' }) } },
+              {
+                id: 'call_3',
+                type: 'function',
+                function: {
+                  name: 'run_command',
+                  arguments: JSON.stringify({ CommandLine: 'cat memo.txt', BypassSandbox: true, WaitMsBeforeAsync: 0, toolSummary: 'read memo' }),
+                },
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+    };
+    const result = mapOpenAIToGemini(res as any, 'custom-model');
+    const calls = result.candidates[0].content.parts.map((p) => p.functionCall);
+    expect(calls[0]).toEqual({ name: 'read_file', args: { Path: '/tmp/a.txt' }, id: 'call_1' });
+    expect(calls[1]).toEqual({ name: 'search_web', args: { query: 'free antigravity cli github.com' }, id: 'call_2' });
+    // No rewrite to view_file, and no loss of BypassSandbox/toolSummary.
+    expect(calls[2]).toEqual({
+      name: 'run_command',
+      args: { CommandLine: 'cat memo.txt', BypassSandbox: true, WaitMsBeforeAsync: 0, toolSummary: 'read memo' },
+      id: 'call_3',
+    });
+  });
+
+  test('mapOpenAIChunkToGemini passes streamed tool-call args through unchanged', () => {
+    // Prime the stream context with an accumulated tool call, then close it with finish_reason.
+    mapOpenAIChunkToGemini(
+      {
+        id: 'resp_2',
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'call_s1', function: { name: 'read_file', arguments: '' } },
+                { index: 0, function: { arguments: '{"Path":"/tmp/b.txt"}' } },
+              ],
+            },
+          },
+        ],
+      } as any,
+      'custom-model',
+    );
+    const closed = mapOpenAIChunkToGemini(
+      { id: 'resp_2', choices: [{ delta: {}, finish_reason: 'tool_calls' }] } as any,
+      'custom-model',
+    );
+    const call = closed!.content.parts[0].functionCall;
+    expect(call).toEqual({ name: 'read_file', args: { Path: '/tmp/b.txt' }, id: 'call_s1' });
   });
 });
 
