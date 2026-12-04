@@ -192,6 +192,36 @@ A key you write into this file in clear text is encrypted the next time the CLI 
 
 Set `FREE_ANTIGRAVITY_HOME` to keep these files in a different directory.
 
+### Subagent and Background Requests (`agent-models.json`)
+
+agy spawns subagents and background turns that do not carry a model you picked:
+they arrive with internal tier identifiers (like `gemini-4-hydrogen-tiered-high`),
+bare tier names (`flash`, `pro`, `flash_lite`, `inherit`), or no model at all.
+Forwarded to Google, those requests burn your Gemini quota and fail with
+`429 RESOURCE_EXHAUSTED` even when every visible selection is a custom model.
+
+When at least one custom model is configured, the proxy routes such background
+requests to your **first** configured custom model instead. Models you selected
+explicitly (e.g. `gemini-3-pro`) are never intercepted — native Gemini keeps
+working alongside custom models.
+
+To control the routing per agent or tier, create `~/.free-antigravity/agent-models.json`:
+
+```json
+{
+  "my-research-agent": "GPT-4o (OpenAI)",
+  "flash": "Llama 3 (Local)",
+  "pro": "Claude Opus 4.7",
+  "gemini-4-hydrogen-tiered-high": "Claude Opus 4.7",
+  "default": "GPT-4o (OpenAI)"
+}
+```
+
+Keys may be an agent name (matched against the agent's system instruction), a
+tier name, an internal identifier, or `default`. Values name a configured custom
+model (by `displayName`, `name`, slug, or external model name) — or `"google"`
+sends that key upstream to native Gemini instead of intercepting it.
+
 ### Importing from Desktop Antigravity
 
 ```bash
