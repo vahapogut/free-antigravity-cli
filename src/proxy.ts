@@ -12,21 +12,6 @@ import { log, describeHeaders, describeTarget } from './logger';
 
 // --- Types ---
 
-export interface CustomModel {
-  name: string;
-  displayName: string;
-  description: string;
-  provider: string;
-  apiKey: string;
-  apiUrl: string;
-  externalModelName: string;
-  allowUnauthorized?: boolean;
-  encrypted?: boolean;
-  _slug?: string;
-  timeout?: number;
-  maxRetries?: number;
-}
-
 interface GeminiRequestBody {
   model?: string;
   modelId?: string;
@@ -54,33 +39,17 @@ import { validateCustomModel } from './schemaValidator';
 import { isLocalClientRequest, isSafeRequestTarget } from './proxy/requestGuard';
 import { getModelsPath } from './paths';
 import { loadModels } from './config';
+import { CustomModel, generateModelPlaceholderId, toSlug } from './proxy/modelIdentity';
+import { resolveBackgroundRequest, loadAgentModelMap } from './proxy/backgroundRouting';
+
+// Re-exported for existing callers; implementations live in proxy/modelIdentity.ts.
+export { generateModelPlaceholderId, toSlug };
+export type { CustomModel };
 
 // --- Model Helpers ---
 
-export function generateModelPlaceholderId(model: CustomModel): string {
-  const input = (model.displayName || model.name || 'custom-model').toLowerCase();
-  let hash = 5381;
-  for (let i = 0; i < input.length; i++) {
-    hash = (hash << 5) + hash + input.charCodeAt(i);
-    hash = hash >>> 0;
-  }
-  const placeholderNum = 400 + (Math.abs(hash) % 200);
-  return `MODEL_PLACEHOLDER_M${placeholderNum}`;
-}
-
 export function getCustomModelsPath(): string {
   return getModelsPath();
-}
-
-export function toSlug(model: CustomModel): string {
-  return (
-    'custom-' +
-    (model.externalModelName || model.name)
-      .replace(/^models\//, '')
-      .replace(/[^a-zA-Z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase()
-  );
 }
 
 // --- Model Loading ---
@@ -527,17 +496,43 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
       try {
         const reqJson = JSON.parse(fullBody.toString('utf-8')) as Record<string, unknown>;
         const modelName = reqJson.model as string | undefined;
-        if (modelName) {
-          const customModels = loadCustomModels();
-          const matched = customModels.find((m) => {
-            const enumName = generateModelPlaceholderId(m);
-            return m.name === modelName || toSlug(m) === modelName || m.displayName === modelName || enumName === modelName || enumName === (reqJson.modelId || reqJson.model_id);
-          });
-          if (matched) {
-            log.info(`[Proxy] Custom model match: ${modelName} → ${matched.displayName}`);
+        const customModels = loadCustomModels();
+        const matched = modelName
+          ? customModels.find((m) => {
+              const enumName = generateModelPlaceholderId(m);
+              return m.name === modelName || toSlug(m) === modelName || m.displayName === modelName || enumName === modelName || enumName === (reqJson.modelId || reqJson.model_id);
+            })
+          : undefined;
+        if (matched) {
+          log.info(`[Proxy] Custom model match: ${modelName} → ${matched.displayName}`);
+          const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
+          handleCustomModelRequest(res, matched, (reqJson.request || reqJson) as GeminiRequestBody, isStream);
+          return;
+        }
+        // 3b. Subagent/background turns. On agy 1.5.x a subagent turn carries
+        // the same model id as the main session, so it is identified by its
+        // request labels (subagent_type / parent_cascade_id), never by the
+        // model id — routing on the shared codename would hijack the main chat.
+        // Older agy sent internal tier ids / bare tier names / no model, which
+        // isBackgroundModelId still recognises. Forwarded to Google these burn
+        // quota and fail with 429 even when every visible selection is a custom
+        // model (#14). Opt-in: only agent-models.json enables it, so a setup
+        // that merely saved a custom model keeps today's behaviour. Main-session
+        // turns and explicit native selections fall through to Google untouched.
+        const agentMap = customModels.length > 0 ? loadAgentModelMap() : null;
+        if (agentMap) {
+          const innerBody = (reqJson.request || reqJson) as Record<string, unknown>;
+          const systemText = JSON.stringify(reqJson.systemInstruction || innerBody.systemInstruction || '');
+          const labels = (innerBody.labels ?? reqJson.labels ?? null) as Record<string, unknown> | null;
+          const decision = resolveBackgroundRequest({ rawModel: modelName, systemText, labels, customModels, agentMap });
+          if (decision.route === 'custom' && decision.model) {
+            log.info(`[Proxy] Routing background request ${modelName ? `"${modelName}"` : '(no model)'} to ${decision.model.displayName}: ${decision.reason}`);
             const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
-            handleCustomModelRequest(res, matched, (reqJson.request || reqJson) as GeminiRequestBody, isStream);
+            handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream);
             return;
+          }
+          if (decision.route === 'google') {
+            log.info(`[Proxy] Forwarding background request upstream per agent-models.json: ${decision.reason}`);
           }
         }
       } catch (err) { log.error('[Proxy] Parse error:', err); }
