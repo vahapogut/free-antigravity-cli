@@ -652,6 +652,28 @@ export function mapOpenAIToGemini(
   };
 }
 
+/**
+ * A turn the token limit cut off. Only its own thought and visible text are returned: nothing in the
+ * turn reaches a tool parser, because what looks like a call there may be half-written, or merely an
+ * example the model was writing about.
+ */
+export function mapTokenLimitedToGemini(openAiRes: OpenAIResponse): GeminiGenerateContentResponse {
+  const message = openAiRes.choices?.[0]?.message;
+  const parts: GeminiPart[] = [];
+  const thought = message?.reasoning_content || message?.reasoning;
+  if (thought) parts.push({ text: thought, thought: true });
+  const visible = nativeVisibleText(message);
+  if (visible) parts.push({ text: visible });
+  return {
+    candidates: [{ content: { parts, role: 'model' }, finishReason: 'MAX_TOKENS', index: 0 }],
+    usageMetadata: {
+      promptTokenCount: openAiRes.usage?.prompt_tokens || 0,
+      candidatesTokenCount: openAiRes.usage?.completion_tokens || 0,
+      totalTokenCount: openAiRes.usage?.total_tokens || 0,
+    },
+  };
+}
+
 // ─── STREAM CHUNK: OpenAI → Gemini ────────────────────────────────────────
 
 export function mapOpenAIChunkToGemini(chunk: OpenAIResponse, modelName: string): GeminiCandidate | null {

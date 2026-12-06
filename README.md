@@ -224,7 +224,7 @@ The pin refers to a saved model by its internal `models/…` name. Its URL and c
 
 When a reserve is applied, the loopback response includes `X-Agy-Raw-Prompt-Tokens` and `X-Agy-Context-Reserve` so you can distinguish provider usage from AGY's checkpoint accounting.
 
-Pins currently support `openai`, `custom`, `openrouter`, and `ollama` **chat completions** models. Use the model ID returned by your provider (aliases that return another ID are rejected). Each pinned completion is buffered, then returned to AGY as JSON or one complete streaming event with final tool calls and usage. HTTPS certificates must validate. Restart the wrapper to load changes to the pin file.
+Pins currently support `openai`, `custom`, `openrouter`, and `ollama` **chat completions** models. Use the model ID returned by your provider (aliases that return another ID are rejected). Each pinned turn is streamed from its model, then returned to AGY as JSON or one complete streaming event with final tool calls and usage. A turn is cut only after five minutes without a text, reasoning or tool-call fragment from the model, and provider heartbeats do not reset that clock. Pinned turns have no total time limit. The model's `timeout` setting does not apply to pinned turns. The model's provider must accept `stream_options: { include_usage: true }`. HTTPS certificates must validate. Restart the wrapper to load changes to the pin file.
 
 ## Technical Details
 
