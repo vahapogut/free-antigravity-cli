@@ -265,6 +265,8 @@ The proxy runs on `http://127.0.0.1:50998` and:
 
 **Local only.** The proxy listens on `127.0.0.1`. It answers only requests addressed to its own `Host`, refuses requests that come from a web page (an `Origin` of another site), and sends no CORS headers. A site open in your browser cannot use it.
 
+**Large requests.** The proxy forwards requests of up to 480 MiB and answers a larger one with a readable `413`, and while it reads a request it briefly needs up to about six times that request's size in free memory (allow for roughly 3 GiB when a request nears the limit).
+
 ### Provider Translation
 
 | Provider | Request Translation | Response Translation | Streaming |

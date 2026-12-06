@@ -338,7 +338,17 @@ function handleCustomModelRequest(
 
 // --- Main Request Handler ---
 
-function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, pins?: ReadonlyMap<string, AgentPin>): void {
+// A safety belt against a runaway request only; the real size limit is the
+// upstream's. It sits just under Node's string ceiling (about 512 MiB), above
+// which the body could no longer be read as text to find its model.
+export const MAX_BODY_SIZE = 480 * 1024 * 1024;
+
+// Rounded up, so nothing under a limit ever reads as over it.
+function describeSize(bytes: number): string {
+  return bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)} KiB` : `${Math.ceil(bytes / 1024 / 1024)} MiB`;
+}
+
+function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, pins: ReadonlyMap<string, AgentPin> | undefined, maxBodySize = MAX_BODY_SIZE): void {
   // Only the local agy CLI is served; no CORS headers are sent, so browsers get nothing.
   if (!isLocalClientRequest(req)) {
     const shown = (value: string | undefined) => (value === undefined ? 'none' : JSON.stringify(value.slice(0, 100)));
@@ -366,23 +376,29 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, pins
     return;
   }
 
-  const MAX_BODY_SIZE = 10 * 1024 * 1024;
   let bodyLength = 0;
-  let bodyRejected = false;
-  const bodyChunks: Buffer[] = [];
+  let tooLarge = false;
+  let bodyChunks: Buffer[] = [];
 
   req.on('data', (chunk) => {
     bodyLength += chunk.length;
-    if (bodyLength > MAX_BODY_SIZE) {
-      if (!bodyRejected) { bodyRejected = true; req.destroy(); res.writeHead(413); res.end(JSON.stringify({ error: 'Request body too large' })); }
-      return;
-    }
+    if (tooLarge) return;
+    // Past the limit, stop keeping the body but keep reading it: a client that
+    // is still uploading can only receive the answer if its request completes.
+    if (bodyLength > maxBodySize) { tooLarge = true; bodyChunks = []; return; }
     bodyChunks.push(chunk);
   });
 
   req.on('end', () => {
-    if (bodyRejected) return;
+    if (tooLarge) {
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 413, status: 'RESOURCE_EXHAUSTED', message: `Request body is ${describeSize(bodyLength)}; this router forwards at most ${describeSize(maxBodySize)}. Compact the conversation or start a new one.` } }));
+      return;
+    }
     const fullBody = Buffer.concat(bodyChunks);
+    // The request's own listeners hold this array until the response ends, which for a pinned turn
+    // is as long as its model takes to answer. The copy above is all that is needed from here on.
+    bodyChunks.length = 0;
 
     log.info(`[Proxy] ${req.method} ${describeTarget(req.url)}`);
     log.info(`[Proxy] Headers: ${describeHeaders(req.headers)}`);
@@ -586,11 +602,11 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, pins
 
 // --- Server Start/Stop ---
 
-export function startProxy(port = 50998): Promise<number> {
+export function startProxy(port = 50998, maxBodySize = MAX_BODY_SIZE): Promise<number> {
   return new Promise((resolve, reject) => {
     const file = process.env.ANTIGRAVITY_AGENT_PINS;
     const pins = file ? loadAgentPins(file) : undefined;
-    server = http.createServer((req, res) => handleRequest(req, res, pins));
+    server = http.createServer((req, res) => handleRequest(req, res, pins, maxBodySize));
     server.listen(port, '127.0.0.1', () => {
       proxyPort = (server!.address() as import('net').AddressInfo).port;
       startCleanupInterval();
