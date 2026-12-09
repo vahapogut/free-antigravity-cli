@@ -432,6 +432,12 @@ rm -rf ~/.free-antigravity
 
 ## Changelog
 
+### v1.2.2 (2026-12-09)
+
+Thanks to mwpastore for the fix (#15) and KAIRI3901 for the report (#14).
+
+- **fix**: Tool calls from OpenAI-compatible providers (`openai`, `custom`, `ollama`, `openrouter`, `groq`, ...) reach agy unchanged. Earlier versions added an `AbsolutePath` argument to `read_file`, `write_file`, `invoke_subagent` and other tools whose arguments contain a path-like string, and rewrote some `run_command` calls into tools agy 1.4 and later no longer has. agy 1.5 rejected those calls (`additional properties 'AbsolutePath' not allowed`) and the model kept retrying (#14). The `anthropic` provider already did this in 1.2.0.
+
 ### v1.2.1 (2026-11-22)
 
 - **fix**: Tool schemas sent to OpenAI-compatible providers (`openai`, `custom`, `ollama`, `openrouter`, `groq`, ...) carry `minLength`, `maxItems` and similar keywords as numbers. agy sends them as strings, and servers that build a grammar from the schema, such as llama.cpp, rejected the request (#11). The `anthropic`, `llamacpp` and `lmstudio` providers already did this in 1.2.0.
