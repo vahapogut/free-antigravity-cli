@@ -9,7 +9,7 @@ jest.mock('https', () => {
   return {
     ...originalHttps,
     request: jest.fn((url: any, options: any, callback?: any) => {
-      const mockResponse = {
+      const mockResponse: any = {
         statusCode: 200,
         headers: { 'content-type': 'application/json' },
         on: (event: string, handler: any) => {
@@ -19,7 +19,15 @@ jest.mock('https', () => {
           if (event === 'end') {
             setImmediate(() => handler());
           }
-        }
+        },
+        // proxyToGoogle pipes the upstream response straight to the client.
+        pipe: (dest: any) => {
+          setImmediate(() => {
+            dest.write(Buffer.from(JSON.stringify({ models: [] })));
+            dest.end();
+          });
+          return dest;
+        },
       };
       if (callback) {
         setImmediate(() => callback(mockResponse));
@@ -37,6 +45,9 @@ jest.mock('https', () => {
 
 import { startProxy, stopProxy } from '../src/proxy';
 import { stopCleanupInterval } from '../src/proxy/shared';
+import * as https from 'https';
+
+const upstreamRequests = () => (https.request as unknown as jest.Mock).mock.calls.map((call) => String(call[0]));
 
 describe('Proxy Server Integration', () => {
   let request: any;
@@ -82,6 +93,96 @@ describe('Proxy Server Integration', () => {
     const models = res.body.models || [];
     const customExists = models.some((m: any) => m.displayName === 'Custom Test Model');
     expect(customExists).toBe(true);
+    // Injected entries must not carry quotaInfo: agy's real quota payload nests
+    // it under groups[].buckets[], and faking it was removed on review (#16).
+    const injected = models.find((m: any) => m.displayName === 'Custom Test Model');
+    expect(injected.quotaInfo).toBeUndefined();
+  });
+
+  // Subagent/background turns. On agy 1.5.x a subagent turn shares the main
+  // session's model codename (e.g. "gemini-4-neon-medium") and is identified
+  // only by its request labels (subagent_type / parent_cascade_id). Older agy
+  // sent internal tier ids / bare tiers / no model. Routing is opt-in (only
+  // when agent-models.json exists) and must NEVER touch main-session turns.
+  describe('background/subagent routing', () => {
+    const agentModelsPath = path.join(process.env.FREE_ANTIGRAVITY_HOME!, 'agent-models.json');
+    // A turn with no subagent labels: the main session's own request.
+    const mainTurn = (model: string) => ({ model, request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } });
+    // A turn whose labels mark it a subagent (agy 1.5.x shape).
+    const subTurn = (model: string) => ({
+      model,
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        labels: { subagent_type: 'research', parent_cascade_id: 'root-cascade' },
+      },
+    });
+
+    beforeEach(() => {
+      (https.request as unknown as jest.Mock).mockClear();
+    });
+
+    afterAll(() => {
+      fs.rmSync(agentModelsPath, { force: true });
+    });
+
+    test('does NOT intercept background turns without agent-models.json (opt-in)', async () => {
+      // A saved custom model alone must not move subagent turns off Gemini.
+      expect(fs.existsSync(agentModelsPath)).toBe(false);
+      const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(subTurn('gemini-4-hydrogen-tiered-high'));
+      expect(res.status).toBe(200);
+      expect(upstreamRequests().some((u) => u.includes('googleapis.com'))).toBe(true);
+    });
+
+    test('routes an opted-in subagent (tiered id) to the custom model, not Google', async () => {
+      fs.writeFileSync(agentModelsPath, JSON.stringify({ default: 'Custom Test Model' }));
+      const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(subTurn('gemini-4-hydrogen-tiered-high'));
+      expect(res.status).toBe(200);
+      const urls = upstreamRequests();
+      expect(urls.some((u) => u.includes('googleapis.com'))).toBe(false);
+      expect(urls.some((u) => u.includes('api.openai.com'))).toBe(true);
+    });
+
+    // The core safety guarantee: agy 1.5.x shares one codename between the main
+    // session and its subagents; only the labelled subagent moves, the main
+    // turn stays on native Gemini even with a custom "default".
+    test('opt-in default routes the labelled subagent but leaves the shared-codename main turn on Google', async () => {
+      fs.writeFileSync(agentModelsPath, JSON.stringify({ default: 'Custom Test Model' }));
+
+      (https.request as unknown as jest.Mock).mockClear();
+      const sub = await request.post('/v1internal:streamGenerateContent?alt=sse').send(subTurn('gemini-4-neon-medium'));
+      expect(sub.status).toBe(200);
+      expect(upstreamRequests().some((u) => u.includes('api.openai.com'))).toBe(true);
+
+      (https.request as unknown as jest.Mock).mockClear();
+      const main = await request.post('/v1internal:streamGenerateContent?alt=sse').send(mainTurn('gemini-4-neon-medium'));
+      expect(main.status).toBe(200);
+      const urls = upstreamRequests();
+      expect(urls.some((u) => u.includes('googleapis.com'))).toBe(true);
+      expect(urls.some((u) => u.includes('api.openai.com'))).toBe(false);
+    });
+
+    test('agent-models.json can route a subagent by its subagent_type', async () => {
+      fs.writeFileSync(agentModelsPath, JSON.stringify({ research: 'Custom Test Model' }));
+      const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(subTurn('gemini-4-neon-medium'));
+      expect(res.status).toBe(200);
+      const urls = upstreamRequests();
+      expect(urls.some((u) => u.includes('api.openai.com'))).toBe(true);
+      expect(urls.some((u) => u.includes('googleapis.com'))).toBe(false);
+    });
+
+    test('an opted-in map that maps a key to "google" still forwards it upstream', async () => {
+      fs.writeFileSync(agentModelsPath, JSON.stringify({ 'gemini-4-hydrogen-tiered-high': 'google' }));
+      const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(subTurn('gemini-4-hydrogen-tiered-high'));
+      expect(res.status).toBe(200);
+      expect(upstreamRequests().some((u) => u.includes('googleapis.com'))).toBe(true);
+    });
+
+    test('still forwards an explicit native Gemini selection to Google when opted in', async () => {
+      fs.writeFileSync(agentModelsPath, JSON.stringify({ default: 'Custom Test Model' }));
+      const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(mainTurn('gemini-3-pro'));
+      expect(res.status).toBe(200);
+      expect(upstreamRequests().some((u) => u.includes('googleapis.com'))).toBe(true);
+    });
   });
 
   test('verbose logging never prints credentials', async () => {
