@@ -192,6 +192,56 @@ A key you write into this file in clear text is encrypted the next time the CLI 
 
 Set `FREE_ANTIGRAVITY_HOME` to keep these files in a different directory.
 
+### Subagent and Background Requests (`agent-models.json`)
+
+agy spawns subagents and background turns that do not carry a model you picked.
+On agy 1.5.x such a turn carries the **same** model id as your main session
+(e.g. `gemini-4-neon-medium`) and is marked only by request labels
+(`subagent_type`, `parent_cascade_id`); older agy used internal tier
+identifiers (`gemini-4-hydrogen-tiered-high`), bare tier names (`flash`, `pro`,
+`flash_lite`, `inherit`), or no model at all. Forwarded to Google, those
+requests burn your Gemini quota and fail with `429 RESOURCE_EXHAUSTED` even
+when every visible selection is a custom model.
+
+Because a subagent shares your main session's model id on agy 1.5.x, the proxy
+identifies those turns by their subagent labels, **never** by the model id —
+so your main chat is never moved. This routing is **opt-in**: it only runs when
+an `agent-models.json` exists in the config directory. Saving a custom model
+changes nothing — a setup that chats with native Gemini keeps its subagents and
+background turns on Gemini.
+
+To turn it on, create `~/.free-antigravity/agent-models.json`. A file with
+just a `default` key routes every subagent/background turn to that model
+(your main session is untouched):
+
+```json
+{
+  "default": "GPT-4o (OpenAI)"
+}
+```
+
+Specific keys override `default` per subagent type, agent, or tier:
+
+```json
+{
+  "research": "GPT-4o (OpenAI)",
+  "my-research-agent": "GPT-4o (OpenAI)",
+  "flash": "Llama 3 (Local)",
+  "pro": "Claude Opus 4.7",
+  "gemini-4-hydrogen-tiered-high": "Claude Opus 4.7",
+  "default": "GPT-4o (OpenAI)"
+}
+```
+
+Keys may be a subagent type (the `subagent_type` label, e.g. `research`), an
+agent name (matched against the agent's system instruction), a tier name, an
+internal identifier, or `default`. Values name a configured custom model (by
+`displayName`, `name`, slug, or external model name) — or `"google"` sends that
+key upstream to native Gemini instead of intercepting it.
+
+Your main session and any model you select explicitly (e.g. `gemini-3-pro`) are
+never intercepted — native Gemini keeps working alongside custom models.
+
 ### Importing from Desktop Antigravity
 
 ```bash
@@ -431,6 +481,12 @@ rm -rf ~/.free-antigravity
 
 
 ## Changelog
+
+### v1.2.3 (2026-12-10)
+
+Thanks to mwpastore for the change (#16) and KAIRI3901 for the report (#14).
+
+- **feature**: Subagent and background turns can go to a custom model. agy sends them without a model you picked, so they went to Google even when you chatted with a custom model, used your Gemini quota and could fail with `429 RESOURCE_EXHAUSTED` (#14). This is opt-in: create `agent-models.json` in the config directory, for example `{"default": "GPT-4o (OpenAI)"}`. Keys can also name a subagent type such as `research`, an agent name, a tier (`flash`, `pro`, `flash_lite`) or an internal model id, and the value `"google"` keeps a key on Gemini. Your main session is never moved: on agy 1.5.x it shares its model id with its subagents, so subagent turns are recognised by their request labels instead. Without the file nothing changes. See [Subagent and Background Requests](#subagent-and-background-requests-agent-modelsjson).
 
 ### v1.2.2 (2026-12-09)
 
