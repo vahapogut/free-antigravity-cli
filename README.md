@@ -482,6 +482,12 @@ rm -rf ~/.free-antigravity
 
 ## Changelog
 
+### v1.2.3 (2026-12-10)
+
+Thanks to mwpastore for the change (#16) and KAIRI3901 for the report (#14).
+
+- **feature**: Subagent and background turns can go to a custom model. agy sends them without a model you picked, so they went to Google even when you chatted with a custom model, used your Gemini quota and could fail with `429 RESOURCE_EXHAUSTED` (#14). This is opt-in: create `agent-models.json` in the config directory, for example `{"default": "GPT-4o (OpenAI)"}`. Keys can also name a subagent type such as `research`, an agent name, a tier (`flash`, `pro`, `flash_lite`) or an internal model id, and the value `"google"` keeps a key on Gemini. Your main session is never moved: on agy 1.5.x it shares its model id with its subagents, so subagent turns are recognised by their request labels instead. Without the file nothing changes. See [Subagent and Background Requests](#subagent-and-background-requests-agent-modelsjson).
+
 ### v1.2.2 (2026-12-09)
 
 Thanks to mwpastore for the fix (#15) and KAIRI3901 for the report (#14).
