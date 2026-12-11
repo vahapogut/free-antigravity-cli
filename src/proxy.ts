@@ -41,6 +41,7 @@ import { getModelsPath } from './paths';
 import { loadModels } from './config';
 import { CustomModel, generateModelPlaceholderId, toSlug } from './proxy/modelIdentity';
 import { resolveBackgroundRequest, loadAgentModelMap } from './proxy/backgroundRouting';
+import { applyContextReserve, createStreamUsageTracker, extractResponseUsage } from './proxy/contextReserve';
 
 // Re-exported for existing callers; implementations live in proxy/modelIdentity.ts.
 export { generateModelPlaceholderId, toSlug };
@@ -116,7 +117,7 @@ function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqB
 
 function handleCustomModelRequest(
   res: http.ServerResponse, model: CustomModel, geminiBody: GeminiRequestBody,
-  isStream: boolean, retryCount = 0,
+  isStream: boolean, retryCount = 0, contextReserve = 0,
 ): void {
   const MAX_RETRIES = Math.min(Math.max(model.maxRetries ?? 3, 0), 5);
   const REQUEST_TIMEOUT_MS = model.timeout || 120_000;
@@ -127,6 +128,11 @@ function handleCustomModelRequest(
 
   if (isStream && registry.supportsStreaming(provider)) {
     (payload as Record<string, unknown>).stream = true;
+    // Only ask OpenAI-compatible streams for usage frames when checkpoint headroom is configured,
+    // so backends that reject stream_options are untouched for everyone else.
+    if (contextReserve > 0 && registry.getProviderFormat(provider) === 'openai') {
+      (payload as Record<string, unknown>).stream_options = { include_usage: true };
+    }
   }
 
   if (provider === 'anthropic') {
@@ -173,7 +179,7 @@ function handleCustomModelRequest(
         apiRes.on('end', () => {
           log.error(`[Proxy] Stream API error (${apiRes.statusCode}): ${errorBody.substring(0, 200)}`);
           if (retryCount < MAX_RETRIES) {
-            setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1), 1000 * (retryCount + 1));
+            setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * (retryCount + 1));
             return;
           }
           res.writeHead(apiRes.statusCode!, { 'Content-Type': 'application/json' });
@@ -185,6 +191,7 @@ function handleCustomModelRequest(
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
 
       let buffer = '';
+      const usageTracker = contextReserve > 0 ? createStreamUsageTracker(provider) : null;
       // Per-request stream key so overlapping streams don't share one tool-call context.
       const streamKey = `stream_${Date.now()}_${Math.random().toString(36).slice(2)}`;
       const tagChunk = (parsed: Record<string, unknown>) => {
@@ -204,6 +211,7 @@ function handleCustomModelRequest(
           if (dataStr === '[DONE]') continue;
           try {
             const parsed = tagChunk(JSON.parse(dataStr));
+            usageTracker?.observe(parsed);
             const mapped = registry.translateStreamChunk(provider, parsed, model.name);
             if (mapped) {
               res.write(`data: ${JSON.stringify({ response: { candidates: [mapped] }, traceId: '', metadata: {} })}\n\n`);
@@ -222,6 +230,7 @@ function handleCustomModelRequest(
           if (dataStr !== '[DONE]') {
             try {
               const parsed = tagChunk(JSON.parse(dataStr));
+              usageTracker?.observe(parsed);
               const mapped = registry.translateStreamChunk(provider, parsed, model.name);
               if (mapped) {
                 res.write(`data: ${JSON.stringify({ response: { candidates: [mapped] }, traceId: '', metadata: {} })}\n\n`);
@@ -233,7 +242,14 @@ function handleCustomModelRequest(
             }
           }
         }
-        const finalChunk = { response: { candidates: [{ content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 }] }, traceId: '', metadata: {} };
+        const finalResponse: Record<string, unknown> = {
+          candidates: [{ content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 }],
+        };
+        const streamUsage = usageTracker?.finalize() ?? null;
+        if (streamUsage && applyContextReserve(streamUsage, contextReserve)) {
+          finalResponse.usageMetadata = streamUsage;
+        }
+        const finalChunk = { response: finalResponse, traceId: '', metadata: {} };
         res.write(`data: ${JSON.stringify(finalChunk)}\n\n`);
         res.end();
       });
@@ -242,11 +258,11 @@ function handleCustomModelRequest(
       apiRes.on('data', (chunk: Buffer) => (body += chunk));
       apiRes.on('end', () => {
         if (apiRes.statusCode! >= 500 && retryCount < MAX_RETRIES) {
-          setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1), 1000 * Math.pow(2, retryCount));
+          setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * Math.pow(2, retryCount));
           return;
         }
         if (apiRes.statusCode === 429 && retryCount < MAX_RETRIES) {
-          setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1), 2000 * Math.pow(2, retryCount));
+          setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 2000 * Math.pow(2, retryCount));
           return;
         }
         if (apiRes.statusCode! >= 400) {
@@ -261,11 +277,15 @@ function handleCustomModelRequest(
 
           const providerForResponse = model.provider === 'custom' || model.provider === 'openrouter' ? 'openai' : model.provider;
           const mapped = registry.translateResponse(providerForResponse, parsed, model.name);
+          if (contextReserve > 0) {
+            const usage = extractResponseUsage(providerForResponse, parsed, mapped);
+            if (usage) applyContextReserve(usage, contextReserve);
+          }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ response: mapped, traceId: '', metadata: {} }));
         } catch (e) {
           if (retryCount < MAX_RETRIES) {
-            setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1), 1000 * (retryCount + 1));
+            setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * (retryCount + 1));
             return;
           }
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -278,7 +298,7 @@ function handleCustomModelRequest(
   request.setTimeout(REQUEST_TIMEOUT_MS, () => {
     request.destroy();
     if (retryCount < MAX_RETRIES) {
-      setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1), 1000 * (retryCount + 1));
+      setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * (retryCount + 1));
       return;
     }
     if (!res.headersSent) {
@@ -290,7 +310,7 @@ function handleCustomModelRequest(
   request.on('error', (err) => {
     log.error('[Proxy] Custom Model Request Error:', err);
     if (retryCount < MAX_RETRIES) {
-      setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1), 1000 * (retryCount + 1));
+      setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * (retryCount + 1));
       return;
     }
     if (!res.headersSent) {
@@ -528,7 +548,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
           if (decision.route === 'custom' && decision.model) {
             log.info(`[Proxy] Routing background request ${modelName ? `"${modelName}"` : '(no model)'} to ${decision.model.displayName}: ${decision.reason}`);
             const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
-            handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream);
+            handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream, 0, decision.contextReserve ?? 0);
             return;
           }
           if (decision.route === 'google') {
