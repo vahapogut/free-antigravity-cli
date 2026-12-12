@@ -239,6 +239,25 @@ internal identifier, or `default`. Values name a configured custom model (by
 `displayName`, `name`, slug, or external model name) — or `"google"` sends that
 key upstream to native Gemini instead of intercepting it.
 
+An entry value can also be an object with an optional `contextReserve` when a
+custom backend has a smaller window than `agy`'s native tier budget:
+
+```json
+{
+  "reviewer": { "model": "GPT-4o (OpenAI)", "contextReserve": 112000 },
+  "default": "GPT-4o (OpenAI)"
+}
+```
+
+`contextReserve` defaults to `0`. When set, the proxy adds it to the prompt and
+total token counts reported back to `agy` (leaving output counts, model input,
+and provider billing unchanged), so automatic compaction triggers with that
+much headroom. For example, on a tier with a 512,000-token budget, `112000`
+targets compaction around 400,000 actual input tokens. On OpenAI-compatible
+streaming backends, `stream_options: { include_usage: true }` is sent only when
+`contextReserve` is positive so entries without a reserve keep their existing
+request shape.
+
 Your main session and any model you select explicitly (e.g. `gemini-3-pro`) are
 never intercepted — native Gemini keeps working alongside custom models.
 
@@ -289,6 +308,8 @@ The proxy runs on `http://127.0.0.1:50998` (with automatic fallback if busy) and
 6. **Graceful fallback**: If the Google API is unreachable, returns custom models directly with proper sort ordering
 
 **Local only.** The proxy listens on `127.0.0.1`. It answers only requests addressed to its own `Host`, refuses requests that come from a web page (an `Origin` of another site), and sends no CORS headers. A site open in your browser cannot use it.
+
+**Large requests.** The proxy forwards requests of up to 480 MiB and answers a larger one with a readable `413`, and while it reads a request it briefly needs up to about six times that request's size in free memory (allow for roughly 3 GiB when a request nears the limit).
 
 ### Provider Translation
 
@@ -481,6 +502,13 @@ rm -rf ~/.free-antigravity
 
 
 ## Changelog
+
+### v1.2.4 (2026-12-12)
+
+Thanks to VickY0E for both changes (#19, #20).
+
+- **fix**: Requests over 10 MiB no longer fail. The proxy dropped the connection for any request above 10 MiB, including Gemini turns it only passes through, so a long conversation with screenshots could stop working. The limit is now 480 MiB, and a larger request gets a readable `413` that says how big it was. See [Proxy Server](#proxy-server).
+- **feature**: An `agent-models.json` entry can be an object with a `contextReserve`, for example `{"reviewer": {"model": "GPT-4o (OpenAI)", "contextReserve": 112000}}`. For that entry the proxy adds the reserve to the prompt and total token counts it reports to agy, so agy's automatic compaction starts earlier when the custom model has a smaller context window than agy expects. Without it nothing changes. See [Subagent and Background Requests](#subagent-and-background-requests-agent-modelsjson).
 
 ### v1.2.3 (2026-12-10)
 

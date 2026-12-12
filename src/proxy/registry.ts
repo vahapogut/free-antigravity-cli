@@ -62,6 +62,14 @@ const OPENAI_COMPAT = new Set(['openai', 'ollama', 'openrouter', 'custom', 'groq
 // Providers that use Anthropic-compatible format
 const ANTHROPIC_COMPAT = new Set(['anthropic', 'deepseek', 'kimi', 'fireworks', 'lmstudio', 'llamacpp', 'wafer', 'zai']);
 
+export type ProviderFormat = 'openai' | 'anthropic' | 'google';
+
+export function getProviderFormat(provider: string): ProviderFormat {
+  if (provider === 'google') return 'google';
+  if (ANTHROPIC_COMPAT.has(provider)) return 'anthropic';
+  return 'openai';
+}
+
 export function getTranslator(provider: string): TranslatorModule | null {
   if (OPENAI_COMPAT.has(provider)) return translators.get('openai') || null;
   if (ANTHROPIC_COMPAT.has(provider)) return translators.get('anthropic') || null;

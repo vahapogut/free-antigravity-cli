@@ -35,10 +35,19 @@ import * as path from 'path';
 import { log } from '../logger';
 import { getConfigDir } from '../paths';
 import { CustomModel, generateModelPlaceholderId, toSlug } from './modelIdentity';
+import { isSafeCount } from './contextReserve';
+
+export interface AgentModelObjectEntry {
+  model: string;
+  contextReserve?: number;
+}
+
+export type AgentModelEntry = string | AgentModelObjectEntry;
 
 export interface BackgroundRoutingDecision {
   route: 'custom' | 'google' | 'passthrough';
   model?: CustomModel;
+  contextReserve?: number;
   reason: string;
 }
 
@@ -62,8 +71,32 @@ export function getAgentModelsPath(): string {
   return path.join(getConfigDir(), 'agent-models.json');
 }
 
+function parseAgentModelEntry(key: string, value: unknown): AgentModelEntry | null {
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const obj = value as Record<string, unknown>;
+  for (const field of Object.keys(obj)) {
+    if (field !== 'model' && field !== 'contextReserve') {
+      log.warn(`[Proxy] agent-models.json entry "${key}" has unexpected field "${field}"; dropping the entry.`);
+      return null;
+    }
+  }
+  if (typeof obj.model !== 'string' || !obj.model.trim()) {
+    log.warn(`[Proxy] agent-models.json entry "${key}" must have a non-empty string "model"; dropping the entry.`);
+    return null;
+  }
+  if (obj.contextReserve !== undefined) {
+    if (!isSafeCount(obj.contextReserve)) {
+      log.warn(`[Proxy] agent-models.json entry "${key}" has invalid contextReserve; dropping the entry.`);
+      return null;
+    }
+    return { model: obj.model, contextReserve: obj.contextReserve };
+  }
+  return { model: obj.model };
+}
+
 /** Loads agent-models.json; returns null when absent or unreadable. */
-export function loadAgentModelMap(): Record<string, string> | null {
+export function loadAgentModelMap(): Record<string, AgentModelEntry> | null {
   try {
     const file = getAgentModelsPath();
     if (!fs.existsSync(file)) return null;
@@ -72,9 +105,10 @@ export function loadAgentModelMap(): Record<string, string> | null {
       log.warn('[Proxy] agent-models.json must be a JSON object; ignoring it.');
       return null;
     }
-    const map: Record<string, string> = {};
+    const map: Record<string, AgentModelEntry> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === 'string') map[key] = value;
+      const entry = parseAgentModelEntry(key, value);
+      if (entry !== null) map[key] = entry;
     }
     return map;
   } catch (err) {
@@ -151,7 +185,7 @@ export interface ResolveBackgroundOptions {
   labels?: RequestLabels | null;
   customModels: CustomModel[];
   /** Injected for tests; defaults to loading agent-models.json. */
-  agentMap?: Record<string, string> | null;
+  agentMap?: Record<string, AgentModelEntry> | null;
 }
 
 /**
@@ -177,14 +211,33 @@ export function resolveBackgroundRequest(opts: ResolveBackgroundOptions): Backgr
   }
 
   const defaultModel = customModels[0];
-  const applyValue = (key: string, value: string): BackgroundRoutingDecision => {
-    if (GOOGLE_VALUES.has(value.trim().toLowerCase())) {
-      return { route: 'google', reason: `agent-models.json maps "${key}" to ${value}` };
+  const applyValue = (key: string, entry: AgentModelEntry): BackgroundRoutingDecision => {
+    const target = typeof entry === 'string' ? entry : entry.model;
+    let reserve = 0;
+    if (typeof entry !== 'string' && entry.contextReserve !== undefined) {
+      if (isSafeCount(entry.contextReserve)) {
+        reserve = entry.contextReserve;
+      } else {
+        log.warn(`[Proxy] agent-models.json entry "${key}" has invalid contextReserve; ignoring the reserve.`);
+      }
     }
-    const mapped = resolveCustomModelByName(customModels, value);
-    if (mapped) return { route: 'custom', model: mapped, reason: `agent-models.json maps "${key}" to ${mapped.displayName}` };
-    log.warn(`[Proxy] agent-models.json maps "${key}" to unknown model "${value}"; using ${defaultModel.displayName}.`);
-    return { route: 'custom', model: defaultModel, reason: `mapping "${key}" -> "${value}" resolved to no configured model` };
+    if (GOOGLE_VALUES.has(target.trim().toLowerCase())) {
+      if (reserve > 0) {
+        log.warn(`[Proxy] agent-models.json entry "${key}" sets contextReserve on "${target}"; ignoring reserve on Google passthrough.`);
+      }
+      return { route: 'google', reason: `agent-models.json maps "${key}" to ${target}` };
+    }
+    const mapped = resolveCustomModelByName(customModels, target);
+    if (mapped) {
+      return {
+        route: 'custom',
+        model: mapped,
+        ...(reserve > 0 ? { contextReserve: reserve } : {}),
+        reason: `agent-models.json maps "${key}" to ${mapped.displayName}`,
+      };
+    }
+    log.warn(`[Proxy] agent-models.json maps "${key}" to unknown model "${target}"; using ${defaultModel.displayName}.`);
+    return { route: 'custom', model: defaultModel, reason: `mapping "${key}" -> "${target}" resolved to no configured model` };
   };
 
   if (agentMap) {
