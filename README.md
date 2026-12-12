@@ -503,6 +503,13 @@ rm -rf ~/.free-antigravity
 
 ## Changelog
 
+### v1.2.4 (2026-12-12)
+
+Thanks to VickY0E for both changes (#19, #20).
+
+- **fix**: Requests over 10 MiB no longer fail. The proxy dropped the connection for any request above 10 MiB, including Gemini turns it only passes through, so a long conversation with screenshots could stop working. The limit is now 480 MiB, and a larger request gets a readable `413` that says how big it was. See [Proxy Server](#proxy-server).
+- **feature**: An `agent-models.json` entry can be an object with a `contextReserve`, for example `{"reviewer": {"model": "GPT-4o (OpenAI)", "contextReserve": 112000}}`. For that entry the proxy adds the reserve to the prompt and total token counts it reports to agy, so agy's automatic compaction starts earlier when the custom model has a smaller context window than agy expects. Without it nothing changes. See [Subagent and Background Requests](#subagent-and-background-requests-agent-modelsjson).
+
 ### v1.2.3 (2026-12-10)
 
 Thanks to mwpastore for the change (#16) and KAIRI3901 for the report (#14).
