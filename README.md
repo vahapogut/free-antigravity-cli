@@ -239,6 +239,25 @@ internal identifier, or `default`. Values name a configured custom model (by
 `displayName`, `name`, slug, or external model name) — or `"google"` sends that
 key upstream to native Gemini instead of intercepting it.
 
+An entry value can also be an object with an optional `contextReserve` when a
+custom backend has a smaller window than `agy`'s native tier budget:
+
+```json
+{
+  "reviewer": { "model": "GPT-4o (OpenAI)", "contextReserve": 112000 },
+  "default": "GPT-4o (OpenAI)"
+}
+```
+
+`contextReserve` defaults to `0`. When set, the proxy adds it to the prompt and
+total token counts reported back to `agy` (leaving output counts, model input,
+and provider billing unchanged), so automatic compaction triggers with that
+much headroom. For example, on a tier with a 512,000-token budget, `112000`
+targets compaction around 400,000 actual input tokens. On OpenAI-compatible
+streaming backends, `stream_options: { include_usage: true }` is sent only when
+`contextReserve` is positive so entries without a reserve keep their existing
+request shape.
+
 Your main session and any model you select explicitly (e.g. `gemini-3-pro`) are
 never intercepted — native Gemini keeps working alongside custom models.
 
