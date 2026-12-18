@@ -130,6 +130,9 @@ export function validateCustomModel(model: unknown): ValidationResult {
   if (m.allowUnauthorized !== undefined && typeof m.allowUnauthorized !== 'boolean') {
     return { valid: false, error: 'allowUnauthorized must be a boolean' };
   }
+  if (m.reasoningEffort !== undefined && (typeof m.reasoningEffort !== 'string' || !m.reasoningEffort.trim())) {
+    return { valid: false, error: 'reasoningEffort must be a non-empty string' };
+  }
 
   return { valid: true };
 }

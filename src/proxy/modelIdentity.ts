@@ -17,6 +17,7 @@ export interface CustomModel {
   _slug?: string;
   timeout?: number;
   maxRetries?: number;
+  reasoningEffort?: string;
 }
 
 export function generateModelPlaceholderId(model: CustomModel): string {
@@ -31,12 +32,14 @@ export function generateModelPlaceholderId(model: CustomModel): string {
 }
 
 export function toSlug(model: CustomModel): string {
-  return (
-    'custom-' +
-    (model.externalModelName || model.name)
-      .replace(/^models\//, '')
-      .replace(/[^a-zA-Z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .toLowerCase()
-  );
+  const base = (model.externalModelName || model.name)
+    .replace(/^models\//, '')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+  const effort = (model.reasoningEffort || '')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+  return effort ? `custom-${base}-${effort}` : `custom-${base}`;
 }

@@ -124,6 +124,20 @@ function handleCustomModelRequest(
 
   const provider = model.provider === 'custom' || model.provider === 'openrouter' ? 'openai' : model.provider;
   const payload = registry.translateRequest(provider, geminiBody, model.externalModelName);
+  const reasoningEffort = typeof model.reasoningEffort === 'string' ? model.reasoningEffort.trim() : '';
+  if (reasoningEffort && registry.getProviderFormat(provider) === 'openai') {
+    const body = payload as Record<string, unknown>;
+    body.reasoning_effort = reasoningEffort;
+    if (reasoningEffort.toLowerCase() !== 'none') {
+      delete body.temperature;
+      if (typeof body.max_tokens === 'number' && body.max_tokens < 16384) {
+        body.max_tokens = 32768;
+      }
+      if (typeof body.max_completion_tokens === 'number' && body.max_completion_tokens < 16384) {
+        body.max_completion_tokens = 32768;
+      }
+    }
+  }
   const headers = registry.getProviderHeaders(provider, model.apiKey);
 
   if (isStream && registry.supportsStreaming(provider)) {
