@@ -79,6 +79,10 @@ export function loadCustomModels(): CustomModel[] {
 
 // --- Google Proxy ---
 
+export function rewriteGoogleRequestModel(reqJson: Record<string, unknown>, googleModel: string): Buffer {
+  return Buffer.from(JSON.stringify({ ...reqJson, model: googleModel }), 'utf-8');
+}
+
 function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqBody: Buffer): void {
   const targetUrl = 'https://daily-cloudcode-pa.googleapis.com';
   const parsedUrl = new URL(req.url!, targetUrl);
@@ -87,6 +91,10 @@ function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqB
   headers['host'] = 'daily-cloudcode-pa.googleapis.com';
   delete headers['connection'];
   delete headers['keep-alive'];
+  if (reqBody) {
+    headers['content-length'] = String(reqBody.length);
+    delete headers['transfer-encoding'];
+  }
 
   const options: https.RequestOptions = { method: req.method, headers: headers as Record<string, string> };
 
@@ -578,6 +586,11 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
             return;
           }
           if (decision.route === 'google') {
+            if (decision.googleModel) {
+              log.info(`[Proxy] Forwarding background request upstream as "${decision.googleModel}" per agent-models.json: ${decision.reason}`);
+              proxyToGoogle(req, res, rewriteGoogleRequestModel(reqJson, decision.googleModel));
+              return;
+            }
             log.info(`[Proxy] Forwarding background request upstream per agent-models.json: ${decision.reason}`);
           }
         }
