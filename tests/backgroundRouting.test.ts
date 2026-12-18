@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as http from 'http';
 import * as path from 'path';
 import {
   isBackgroundModelId,
@@ -9,7 +10,8 @@ import {
   loadAgentModelMap,
   getAgentModelsPath,
 } from '../src/proxy/backgroundRouting';
-import { CustomModel, generateModelPlaceholderId } from '../src/proxy/modelIdentity';
+import { CustomModel, generateModelPlaceholderId, toSlug } from '../src/proxy/modelIdentity';
+import { startProxy, stopProxy } from '../src/proxy';
 
 // tests/setup-env.ts points FREE_ANTIGRAVITY_HOME at a fresh temp dir per file.
 const fast: CustomModel = {
@@ -277,5 +279,153 @@ describe('loadAgentModelMap', () => {
   test('ignores a non-object document', () => {
     fs.writeFileSync(getAgentModelsPath(), JSON.stringify(['flash']));
     expect(loadAgentModelMap()).toBeNull();
+  });
+});
+
+describe('proxy subagent routing when main session uses a custom model', () => {
+  const agentModelsPath = path.join(process.env.FREE_ANTIGRAVITY_HOME!, 'agent-models.json');
+  const modelsPath = path.join(process.env.FREE_ANTIGRAVITY_HOME!, 'models.json');
+  let upstreamServer: http.Server;
+  let upstreamPort: number;
+  let proxyPort: number;
+  let receivedModels: string[] = [];
+
+  const postProxy = (payload: unknown) =>
+    new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const body = JSON.stringify(payload);
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: proxyPort,
+          path: '/v1internal:generateContent',
+          method: 'POST',
+          agent: false,
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+        },
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => (text += chunk));
+          res.on('end', () => resolve({ status: res.statusCode || 0, text }));
+        },
+      );
+      req.on('error', reject);
+      req.end(body);
+    });
+
+  beforeAll(async () => {
+    upstreamServer = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => (raw += chunk));
+      req.on('end', () => {
+        const body = JSON.parse(raw) as { model?: string };
+        receivedModels.push(body.model || '');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-test',
+            object: 'chat.completion',
+            choices: [{ index: 0, message: { role: 'assistant', content: `from:${body.model}` }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    upstreamPort = (upstreamServer.address() as { port: number }).port;
+
+    fs.writeFileSync(
+      modelsPath,
+      JSON.stringify({
+        models: [
+          {
+            name: 'models/main-heavy',
+            displayName: 'Main Heavy',
+            description: '',
+            provider: 'openai',
+            apiKey: 'test-key',
+            apiUrl: `http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
+            externalModelName: 'heavy-ext',
+          },
+          {
+            name: 'models/sub-fast',
+            displayName: 'Sub Fast',
+            description: '',
+            provider: 'openai',
+            apiKey: 'test-key',
+            apiUrl: `http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
+            externalModelName: 'fast-ext',
+          },
+        ],
+      }),
+    );
+
+    proxyPort = await startProxy(0);
+  });
+
+  beforeEach(() => {
+    receivedModels = [];
+    try {
+      fs.rmSync(agentModelsPath, { force: true });
+    } catch {
+      /* ignore */
+    }
+  });
+
+  afterAll(async () => {
+    stopProxy();
+    await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    try {
+      fs.rmSync(agentModelsPath, { force: true });
+      fs.rmSync(modelsPath, { force: true });
+    } catch {
+      /* ignore */
+    }
+  });
+
+  test('routes a subagent inheriting a custom main model according to agent-models.json', async () => {
+    fs.writeFileSync(agentModelsPath, JSON.stringify({ tester: 'models/sub-fast', default: 'models/sub-fast' }));
+    const mainSlug = toSlug({ name: 'models/main-heavy', displayName: 'Main Heavy', description: '', provider: 'openai', apiKey: '', apiUrl: '', externalModelName: 'heavy-ext' });
+
+    const res = await postProxy({
+      model: mainSlug,
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'run lint' }] }],
+        labels: { subagent_type: 'tester', parent_cascade_id: 'root-cascade' },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(receivedModels).toEqual(['fast-ext']);
+  });
+
+  test('keeps main-session turns on the selected custom model even when agent-models.json is present', async () => {
+    fs.writeFileSync(agentModelsPath, JSON.stringify({ tester: 'models/sub-fast', default: 'models/sub-fast' }));
+    const mainSlug = toSlug({ name: 'models/main-heavy', displayName: 'Main Heavy', description: '', provider: 'openai', apiKey: '', apiUrl: '', externalModelName: 'heavy-ext' });
+
+    const res = await postProxy({
+      model: mainSlug,
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'hello main' }] }],
+        labels: { cascade_id: 'root-cascade' },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(receivedModels).toEqual(['heavy-ext']);
+  });
+
+  test('preserves inherited custom model for subagents when agent-models.json is absent', async () => {
+    const mainSlug = toSlug({ name: 'models/main-heavy', displayName: 'Main Heavy', description: '', provider: 'openai', apiKey: '', apiUrl: '', externalModelName: 'heavy-ext' });
+
+    const res = await postProxy({
+      model: mainSlug,
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'run lint' }] }],
+        labels: { subagent_type: 'tester', parent_cascade_id: 'root-cascade' },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(receivedModels).toEqual(['heavy-ext']);
   });
 });
