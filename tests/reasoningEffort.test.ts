@@ -32,6 +32,14 @@ describe('reasoningEffort model identity & validation', () => {
     expect(validateCustomModel({ ...base, reasoningEffort: '   ' }).valid).toBe(false);
     expect(validateCustomModel({ ...base, reasoningEffort: 123 }).valid).toBe(false);
   });
+
+  test('validateCustomModel accepts positive integer maxOutputTokens and rejects invalid values', () => {
+    expect(validateCustomModel({ ...base, maxOutputTokens: 32768 }).valid).toBe(true);
+    expect(validateCustomModel({ ...base, maxOutputTokens: 0 }).valid).toBe(false);
+    expect(validateCustomModel({ ...base, maxOutputTokens: -100 }).valid).toBe(false);
+    expect(validateCustomModel({ ...base, maxOutputTokens: 16.5 }).valid).toBe(false);
+    expect(validateCustomModel({ ...base, maxOutputTokens: '32768' }).valid).toBe(false);
+  });
 });
 
 describe('proxy reasoningEffort request translation', () => {
@@ -123,6 +131,27 @@ describe('proxy reasoningEffort request translation', () => {
             externalModelName: 'org/test-model',
             reasoningEffort: 'none',
           },
+          {
+            name: 'models/test-max-output',
+            displayName: 'Test Max Output',
+            description: '',
+            provider: 'openai',
+            apiKey: 'test-key',
+            apiUrl,
+            externalModelName: 'org/test-model-limit',
+            reasoningEffort: 'high',
+            maxOutputTokens: 32768,
+          },
+          {
+            name: 'models/test-o3-max-output',
+            displayName: 'Test O3 Max Output',
+            description: '',
+            provider: 'openai',
+            apiKey: 'test-key',
+            apiUrl,
+            externalModelName: 'openai/o3',
+            maxOutputTokens: 24576,
+          },
         ],
       }),
     );
@@ -144,13 +173,31 @@ describe('proxy reasoningEffort request translation', () => {
     }
   });
 
-  test('sends reasoning_effort, removes temperature, and raises max_tokens floor when reasoningEffort is active', async () => {
+  test('sends reasoning_effort and removes temperature without altering max_tokens when maxOutputTokens is unset', async () => {
     const res = await postProxy('custom-org-test-model-high');
     expect(res.status).toBe(200);
     expect(receivedPayloads).toHaveLength(1);
     expect(receivedPayloads[0].reasoning_effort).toBe('high');
     expect(receivedPayloads[0].temperature).toBeUndefined();
+    expect(receivedPayloads[0].max_tokens).toBe(4096);
+  });
+
+  test('applies maxOutputTokens override only when explicitly configured on the model entry', async () => {
+    const res = await postProxy('custom-org-test-model-limit-high');
+    expect(res.status).toBe(200);
+    expect(receivedPayloads).toHaveLength(1);
+    expect(receivedPayloads[0].reasoning_effort).toBe('high');
+    expect(receivedPayloads[0].temperature).toBeUndefined();
     expect(receivedPayloads[0].max_tokens).toBe(32768);
+  });
+
+  test('applies maxOutputTokens to max_completion_tokens for completion-token models even without reasoningEffort', async () => {
+    const res = await postProxy('custom-openai-o3');
+    expect(res.status).toBe(200);
+    expect(receivedPayloads).toHaveLength(1);
+    expect(receivedPayloads[0].reasoning_effort).toBeUndefined();
+    expect(receivedPayloads[0].max_completion_tokens).toBe(24576);
+    expect(receivedPayloads[0].max_tokens).toBeUndefined();
   });
 
   test('keeps temperature and max_tokens intact when reasoningEffort is "none"', async () => {

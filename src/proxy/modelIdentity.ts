@@ -18,6 +18,7 @@ export interface CustomModel {
   timeout?: number;
   maxRetries?: number;
   reasoningEffort?: string;
+  maxOutputTokens?: number;
 }
 
 export function generateModelPlaceholderId(model: CustomModel): string {

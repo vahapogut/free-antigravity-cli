@@ -133,6 +133,12 @@ export function validateCustomModel(model: unknown): ValidationResult {
   if (m.reasoningEffort !== undefined && (typeof m.reasoningEffort !== 'string' || !m.reasoningEffort.trim())) {
     return { valid: false, error: 'reasoningEffort must be a non-empty string' };
   }
+  if (
+    m.maxOutputTokens !== undefined &&
+    (typeof m.maxOutputTokens !== 'number' || !Number.isInteger(m.maxOutputTokens) || m.maxOutputTokens <= 0)
+  ) {
+    return { valid: false, error: 'maxOutputTokens must be a positive integer' };
+  }
 
   return { valid: true };
 }

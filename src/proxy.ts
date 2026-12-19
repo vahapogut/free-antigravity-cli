@@ -123,19 +123,23 @@ function handleCustomModelRequest(
   const REQUEST_TIMEOUT_MS = model.timeout || 120_000;
 
   const provider = model.provider === 'custom' || model.provider === 'openrouter' ? 'openai' : model.provider;
-  const payload = registry.translateRequest(provider, geminiBody, model.externalModelName);
+  const effectiveBody: GeminiRequestBody =
+    typeof model.maxOutputTokens === 'number' && model.maxOutputTokens > 0
+      ? {
+          ...geminiBody,
+          generationConfig: {
+            ...(geminiBody.generationConfig || {}),
+            maxOutputTokens: model.maxOutputTokens,
+          },
+        }
+      : geminiBody;
+  const payload = registry.translateRequest(provider, effectiveBody, model.externalModelName);
   const reasoningEffort = typeof model.reasoningEffort === 'string' ? model.reasoningEffort.trim() : '';
   if (reasoningEffort && registry.getProviderFormat(provider) === 'openai') {
     const body = payload as Record<string, unknown>;
     body.reasoning_effort = reasoningEffort;
     if (reasoningEffort.toLowerCase() !== 'none') {
       delete body.temperature;
-      if (typeof body.max_tokens === 'number' && body.max_tokens < 16384) {
-        body.max_tokens = 32768;
-      }
-      if (typeof body.max_completion_tokens === 'number' && body.max_completion_tokens < 16384) {
-        body.max_completion_tokens = 32768;
-      }
     }
   }
   const headers = registry.getProviderHeaders(provider, model.apiKey);
@@ -439,7 +443,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
               if (Array.isArray(target)) {
                 const mapped = customModels.map((m) => {
                   const cap = detectModelCapabilities(m, true);
-                  return { name: 'models/' + generateModelPlaceholderId(m), version: '1.0', displayName: m.displayName, description: m.description, inputTokenLimit: cap.maxTokens, outputTokenLimit: cap.maxOutputTokens, supportedGenerationMethods: ['generateContent', 'countTokens'], temperature: cap.isThinking ? undefined : 0.7, topP: cap.isThinking ? undefined : 0.9, topK: cap.isThinking ? undefined : 40 };
+                  return { name: 'models/' + generateModelPlaceholderId(m), version: '1.0', displayName: m.displayName, description: m.description, inputTokenLimit: cap.maxTokens, outputTokenLimit: m.maxOutputTokens ?? cap.maxOutputTokens, supportedGenerationMethods: ['generateContent', 'countTokens'], temperature: cap.isThinking ? undefined : 0.7, topP: cap.isThinking ? undefined : 0.9, topK: cap.isThinking ? undefined : 40 };
                 });
                 return [...mapped, ...target];
               } else if (target && typeof target === 'object') {
@@ -447,7 +451,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
                 customModels.forEach((m) => {
                   const slug = toSlug(m);
                   const cap = detectModelCapabilities(m, true);
-                  (result as Record<string, unknown>)[slug] = { displayName: m.displayName, supportsImages: cap.supportsImages, supportsThinking: cap.isThinking, recommended: true, maxTokens: cap.maxTokens, maxOutputTokens: cap.maxOutputTokens, tokenizerType: 'LLAMA_WITH_SPECIAL', model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' };
+                  (result as Record<string, unknown>)[slug] = { displayName: m.displayName, supportsImages: cap.supportsImages, supportsThinking: cap.isThinking, recommended: true, maxTokens: cap.maxTokens, maxOutputTokens: m.maxOutputTokens ?? cap.maxOutputTokens, tokenizerType: 'LLAMA_WITH_SPECIAL', model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' };
                   m._slug = slug;
                 });
                 return result;
@@ -462,7 +466,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
 
             if (!merged) {
               const modelsMap: Record<string, unknown> = {};
-              customModels.forEach((m) => { const slug = toSlug(m); modelsMap[slug] = { displayName: m.displayName, recommended: true, maxTokens: 1048576, maxOutputTokens: 4096, tokenizerType: 'LLAMA_WITH_SPECIAL', model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; m._slug = slug; });
+              customModels.forEach((m) => { const slug = toSlug(m); modelsMap[slug] = { displayName: m.displayName, recommended: true, maxTokens: 1048576, maxOutputTokens: m.maxOutputTokens ?? 4096, tokenizerType: 'LLAMA_WITH_SPECIAL', model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; m._slug = slug; });
               googleJson.models = modelsMap;
             }
 
@@ -500,7 +504,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
             const customModels = loadCustomModels();
             const mappedCustom: Record<string, unknown> = {};
             const slugs: string[] = [];
-            customModels.forEach((m) => { const slug = toSlug(m); slugs.push(slug); mappedCustom[slug] = { displayName: m.displayName, maxTokens: 1048576, maxOutputTokens: 4096, model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; });
+            customModels.forEach((m) => { const slug = toSlug(m); slugs.push(slug); mappedCustom[slug] = { displayName: m.displayName, maxTokens: 1048576, maxOutputTokens: m.maxOutputTokens ?? 4096, model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; });
             const agentModelSorts = slugs.length > 0 ? [{ groups: [{ modelIds: slugs }] }] : [];
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ models: mappedCustom, agentModelSorts }));
@@ -511,7 +515,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
         log.error('[Proxy] fetchAvailableModels forward error:', err);
         const customModels = loadCustomModels();
         const mappedCustom: Record<string, unknown> = {};
-        customModels.forEach((m) => { mappedCustom[toSlug(m)] = { displayName: m.displayName, maxTokens: 1048576, maxOutputTokens: 4096, model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; });
+        customModels.forEach((m) => { mappedCustom[toSlug(m)] = { displayName: m.displayName, maxTokens: 1048576, maxOutputTokens: m.maxOutputTokens ?? 4096, model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ models: mappedCustom }));
       });
@@ -535,7 +539,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
           try {
             const googleJson = JSON.parse(body) as { models?: unknown[] };
             const customModels = loadCustomModels();
-            const mappedCustom = customModels.map((m) => ({ name: 'models/' + generateModelPlaceholderId(m), version: '1.0', displayName: m.displayName, description: m.description, inputTokenLimit: 1048576, outputTokenLimit: 4096, supportedGenerationMethods: ['generateContent', 'countTokens'], temperature: 0.7, topP: 0.9, topK: 40 }));
+            const mappedCustom = customModels.map((m) => ({ name: 'models/' + generateModelPlaceholderId(m), version: '1.0', displayName: m.displayName, description: m.description, inputTokenLimit: 1048576, outputTokenLimit: m.maxOutputTokens ?? 4096, supportedGenerationMethods: ['generateContent', 'countTokens'], temperature: 0.7, topP: 0.9, topK: 40 }));
             googleJson.models = [...mappedCustom, ...(googleJson.models || [])];
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(googleJson));
