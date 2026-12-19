@@ -236,8 +236,14 @@ Specific keys override `default` per subagent type, agent, or tier:
 Keys may be a subagent type (the `subagent_type` label, e.g. `research`), an
 agent name (matched against the agent's system instruction), a tier name, an
 internal identifier, or `default`. Values name a configured custom model (by
-`displayName`, `name`, slug, or external model name) — or `"google"` sends that
-key upstream to native Gemini instead of intercepting it.
+`displayName`, `name`, slug, or external model name) — or `"google"` (alias
+`"native"`) sends that key upstream to native Gemini unchanged instead of
+intercepting it. To target a specific built-in Google model instead of keeping
+the incoming model id, use `"google:<model_id>"` or `"native:<model_id>"`
+(for example `"google:gemini-4-neon-medium"` or `"google:gemini-4-hydrogen-low"`),
+which rewrites only the top-level `model` field before forwarding upstream.
+Run `antigravity models` and use the first-column id of any non-`custom-*`
+entry to list the built-in model ids available to your account.
 
 An entry value can also be an object with an optional `contextReserve` when a
 custom backend has a smaller window than `agy`'s native tier budget:
