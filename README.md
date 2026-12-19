@@ -190,6 +190,11 @@ Models are stored in `~/.free-antigravity/models.json`:
 
 A key you write into this file in clear text is encrypted the next time the CLI starts; saved keys look like `local-gcm:...`. See [How API Keys Are Protected](#how-api-keys-are-protected).
 
+Optional per-model fields in `models.json`:
+
+* **`reasoningEffort`** *(string, OpenAI-format providers only: `openai`, `custom`, `openrouter`, `ollama`, `groq`, etc.)*: Sets `reasoning_effort` on outgoing requests (e.g. `"low"`, `"medium"`, `"high"`). When active, `temperature` is omitted because reasoning backends reject custom sampling parameters; setting `"none"` sends `reasoning_effort: "none"` while keeping `temperature` intact. Setting `reasoningEffort` also appends `-<effort>` to the model's generated slug (`custom-<model>-<effort>`), so multiple effort variants of the same `externalModelName` stay distinct (and on `agy` 1.6.x, matching `-low`/`-medium`/`-high` slugs were observed to group under `agy`'s `/model` Effort slider). Leave unset to keep the existing slug and request shape unchanged.
+* **`maxOutputTokens`** *(positive integer)*: When set, overrides the outgoing output token limit (`max_tokens` / `max_completion_tokens` on OpenAI-format providers, `max_tokens` on Anthropic, `generationConfig.maxOutputTokens` on Google) and the advertised `maxOutputTokens` in `fetchAvailableModels`. When omitted, `agy`'s limit is passed through unchanged.
+
 Set `FREE_ANTIGRAVITY_HOME` to keep these files in a different directory.
 
 ### Subagent and Background Requests (`agent-models.json`)

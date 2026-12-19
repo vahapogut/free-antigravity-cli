@@ -21,6 +21,8 @@ export interface CustomModelEntry {
   encrypted?: boolean;
   timeout?: number;
   maxRetries?: number;
+  reasoningEffort?: string;
+  maxOutputTokens?: number;
 }
 
 export function ensureConfigDir(): void {
