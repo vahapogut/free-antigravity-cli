@@ -48,6 +48,8 @@ export interface BackgroundRoutingDecision {
   route: 'custom' | 'google' | 'passthrough';
   model?: CustomModel;
   contextReserve?: number;
+  /** True when an explicit key in agent-models.json matched (false on the unmapped customModels[0] fallback). */
+  matched?: boolean;
   reason: string;
 }
 
@@ -225,19 +227,20 @@ export function resolveBackgroundRequest(opts: ResolveBackgroundOptions): Backgr
       if (reserve > 0) {
         log.warn(`[Proxy] agent-models.json entry "${key}" sets contextReserve on "${target}"; ignoring reserve on Google passthrough.`);
       }
-      return { route: 'google', reason: `agent-models.json maps "${key}" to ${target}` };
+      return { route: 'google', matched: true, reason: `agent-models.json maps "${key}" to ${target}` };
     }
     const mapped = resolveCustomModelByName(customModels, target);
     if (mapped) {
       return {
         route: 'custom',
         model: mapped,
+        matched: true,
         ...(reserve > 0 ? { contextReserve: reserve } : {}),
         reason: `agent-models.json maps "${key}" to ${mapped.displayName}`,
       };
     }
     log.warn(`[Proxy] agent-models.json maps "${key}" to unknown model "${target}"; using ${defaultModel.displayName}.`);
-    return { route: 'custom', model: defaultModel, reason: `mapping "${key}" -> "${target}" resolved to no configured model` };
+    return { route: 'custom', model: defaultModel, matched: true, reason: `mapping "${key}" -> "${target}" resolved to no configured model` };
   };
 
   if (agentMap) {
@@ -271,6 +274,7 @@ export function resolveBackgroundRequest(opts: ResolveBackgroundOptions): Backgr
   return {
     route: 'custom',
     model: defaultModel,
+    matched: false,
     reason: isSubagent ? 'subagent request has no mapping' : 'request carries no model',
   };
 }
