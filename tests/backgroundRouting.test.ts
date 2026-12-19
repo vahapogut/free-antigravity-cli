@@ -333,10 +333,21 @@ describe('proxy subagent routing when main session uses a custom model', () => {
     await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
     upstreamPort = (upstreamServer.address() as { port: number }).port;
 
+    // List a distinct fallback model first so tests catch accidental customModels[0] hijacking
+    // when the user's selected main model (models/main-heavy) is not first in models.json.
     fs.writeFileSync(
       modelsPath,
       JSON.stringify({
         models: [
+          {
+            name: 'models/fallback-first',
+            displayName: 'Fallback First',
+            description: '',
+            provider: 'openai',
+            apiKey: 'test-key',
+            apiUrl: `http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
+            externalModelName: 'fallback-ext',
+          },
           {
             name: 'models/main-heavy',
             displayName: 'Main Heavy',
@@ -427,5 +438,71 @@ describe('proxy subagent routing when main session uses a custom model', () => {
 
     expect(res.status).toBe(200);
     expect(receivedModels).toEqual(['heavy-ext']);
+  });
+
+  test('keeps unmapped subagents on the selected custom model instead of falling back to models.json[0]', async () => {
+    // Only "research" is mapped and there is no "default" key.
+    fs.writeFileSync(agentModelsPath, JSON.stringify({ research: 'models/sub-fast' }));
+    const mainSlug = toSlug({ name: 'models/main-heavy', displayName: 'Main Heavy', description: '', provider: 'openai', apiKey: '', apiUrl: '', externalModelName: 'heavy-ext' });
+
+    const res = await postProxy({
+      model: mainSlug,
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'run lint' }] }],
+        labels: { subagent_type: 'tester', parent_cascade_id: 'root-cascade' },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(receivedModels).toEqual(['heavy-ext']);
+  });
+
+  test('keeps subagents on the selected custom model when mapped to plain "google" or default "google"', async () => {
+    const mainSlug = toSlug({ name: 'models/main-heavy', displayName: 'Main Heavy', description: '', provider: 'openai', apiKey: '', apiUrl: '', externalModelName: 'heavy-ext' });
+
+    // Explicit plain "google" on the subagent type
+    fs.writeFileSync(agentModelsPath, JSON.stringify({ tester: 'google' }));
+    const resExplicit = await postProxy({
+      model: mainSlug,
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'run lint' }] }],
+        labels: { subagent_type: 'tester', parent_cascade_id: 'root-cascade' },
+      },
+    });
+    expect(resExplicit.status).toBe(200);
+    expect(receivedModels).toEqual(['heavy-ext']);
+
+    // Plain "google" via "default"
+    receivedModels = [];
+    fs.writeFileSync(agentModelsPath, JSON.stringify({ default: 'google' }));
+    const resDefault = await postProxy({
+      model: mainSlug,
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'run lint' }] }],
+        labels: { subagent_type: 'tester', parent_cascade_id: 'root-cascade' },
+      },
+    });
+    expect(resDefault.status).toBe(200);
+    expect(receivedModels).toEqual(['heavy-ext']);
+  });
+
+  test('marks matched=true on explicit entries and matched=false on unmapped fallback', () => {
+    const explicit = resolveBackgroundRequest({
+      rawModel: 'custom-heavy-ext',
+      labels: { subagent_type: 'research', parent_cascade_id: 'root-cascade' },
+      customModels: [fast, reasoner],
+      agentMap: { research: 'Reasoning Model' },
+    });
+    expect(explicit.matched).toBe(true);
+    expect(explicit.model?.name).toBe('models/reasoner-model');
+
+    const unmapped = resolveBackgroundRequest({
+      rawModel: 'custom-heavy-ext',
+      labels: { subagent_type: 'tester', parent_cascade_id: 'root-cascade' },
+      customModels: [fast, reasoner],
+      agentMap: { research: 'Reasoning Model' },
+    });
+    expect(unmapped.matched).toBe(false);
+    expect(unmapped.model?.name).toBe('models/fast-model');
   });
 });

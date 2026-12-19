@@ -547,31 +547,41 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
         const labels = (innerBody.labels ?? reqJson.labels ?? null) as Record<string, unknown> | null;
         const agentMap = customModels.length > 0 ? loadAgentModelMap() : null;
 
-        // 3a. Subagent turns inherit the main session's model id, even when that model
-        // is a custom model. When agent-models.json is configured, evaluate per-agent
-        // routing before the direct custom-model match so subagent overrides take effect.
-        if (agentMap && detectSubagent(labels).isSubagent) {
-          const systemText = JSON.stringify(reqJson.systemInstruction || innerBody.systemInstruction || '');
-          const decision = resolveBackgroundRequest({ rawModel: modelName, systemText, labels, customModels, agentMap });
-          if (decision.route === 'custom' && decision.model) {
-            log.info(`[Proxy] Routing subagent request ${modelName ? `"${modelName}"` : '(no model)'} to ${decision.model.displayName}: ${decision.reason}`);
-            const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
-            handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream, 0, decision.contextReserve ?? 0);
-            return;
-          }
-          if (decision.route === 'google') {
-            log.info(`[Proxy] Forwarding subagent request upstream per agent-models.json: ${decision.reason}`);
-            proxyToGoogle(req, res, fullBody);
-            return;
-          }
-        }
-
         const matched = modelName
           ? customModels.find((m) => {
               const enumName = generateModelPlaceholderId(m);
               return m.name === modelName || toSlug(m) === modelName || m.displayName === modelName || enumName === modelName || enumName === (reqJson.modelId || reqJson.model_id);
             })
           : undefined;
+
+        // 3a. Subagent turns inherit the main session's model id, even when that model
+        // is a custom model. When agent-models.json has an explicit entry for the turn,
+        // apply it before the direct custom-model match. Unmapped subagents and plain
+        // "google"/"native" targets on an inherited custom model fall through to the
+        // direct custom-model match so they stay on the user's selected model instead
+        // of hijacking to models.json[0] or sending a custom id upstream to Google.
+        if (agentMap && detectSubagent(labels).isSubagent) {
+          const systemText = JSON.stringify(reqJson.systemInstruction || innerBody.systemInstruction || '');
+          const decision = resolveBackgroundRequest({ rawModel: modelName, systemText, labels, customModels, agentMap });
+          if (decision.matched) {
+            if (decision.route === 'custom' && decision.model) {
+              log.info(`[Proxy] Routing subagent request ${modelName ? `"${modelName}"` : '(no model)'} to ${decision.model.displayName}: ${decision.reason}`);
+              const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
+              handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream, 0, decision.contextReserve ?? 0);
+              return;
+            }
+            if (decision.route === 'google') {
+              if (matched) {
+                log.warn(`[Proxy] agent-models.json maps subagent to plain "google"/"native", but inherited model "${modelName}" is a custom model that Google would reject; keeping "${matched.displayName}". Use "google:<model_id>" (#27) to target a specific Google model.`);
+              } else {
+                log.info(`[Proxy] Forwarding subagent request upstream per agent-models.json: ${decision.reason}`);
+                proxyToGoogle(req, res, fullBody);
+                return;
+              }
+            }
+          }
+        }
+
         if (matched) {
           log.info(`[Proxy] Custom model match: ${modelName} → ${matched.displayName}`);
           const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
