@@ -79,6 +79,10 @@ export function loadCustomModels(): CustomModel[] {
 
 // --- Google Proxy ---
 
+export function rewriteGoogleRequestModel(reqJson: Record<string, unknown>, googleModel: string): Buffer {
+  return Buffer.from(JSON.stringify({ ...reqJson, model: googleModel }), 'utf-8');
+}
+
 function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqBody: Buffer): void {
   const targetUrl = 'https://daily-cloudcode-pa.googleapis.com';
   const parsedUrl = new URL(req.url!, targetUrl);
@@ -87,6 +91,10 @@ function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqB
   headers['host'] = 'daily-cloudcode-pa.googleapis.com';
   delete headers['connection'];
   delete headers['keep-alive'];
+  if (reqBody) {
+    headers['content-length'] = String(reqBody.length);
+    delete headers['transfer-encoding'];
+  }
 
   const options: https.RequestOptions = { method: req.method, headers: headers as Record<string, string> };
 
@@ -572,57 +580,28 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
             })
           : undefined;
 
-        // 3a. Subagent turns inherit the main session's model id, even when that model
-        // is a custom model. When agent-models.json has an explicit entry for the turn,
-        // apply it before the direct custom-model match. Unmapped subagents and plain
-        // "google"/"native" targets on an inherited custom model fall through to the
-        // direct custom-model match so they stay on the user's selected model instead
-        // of hijacking to models.json[0] or sending a custom id upstream to Google.
-        if (agentMap && detectSubagent(labels).isSubagent) {
+        // Only labelled subagents may override a directly selected custom model.
+        // Unmapped ones inherit it instead of using the first configured model.
+        const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
+        if (agentMap && (!matched || detectSubagent(labels).isSubagent)) {
           const systemText = JSON.stringify(reqJson.systemInstruction || innerBody.systemInstruction || '');
           const decision = resolveBackgroundRequest({ rawModel: modelName, systemText, labels, customModels, agentMap });
-          if (decision.matched) {
-            if (decision.route === 'custom' && decision.model) {
-              log.info(`[Proxy] Routing subagent request ${modelName ? `"${modelName}"` : '(no model)'} to ${decision.model.displayName}: ${decision.reason}`);
-              const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
-              handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream, 0, decision.contextReserve ?? 0);
-              return;
-            }
-            if (decision.route === 'google') {
-              if (matched) {
-                log.warn(`[Proxy] agent-models.json maps subagent to plain "google"/"native", but inherited model "${modelName}" is a custom model that Google would reject; keeping "${matched.displayName}". Use "google:<model_id>" (#27) to target a specific Google model.`);
-              } else {
-                log.info(`[Proxy] Forwarding subagent request upstream per agent-models.json: ${decision.reason}`);
-                proxyToGoogle(req, res, fullBody);
-                return;
-              }
-            }
-          }
-        }
-
-        if (matched) {
-          log.info(`[Proxy] Custom model match: ${modelName} → ${matched.displayName}`);
-          const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
-          handleCustomModelRequest(res, matched, innerBody as GeminiRequestBody, isStream);
-          return;
-        }
-        // 3b. Non-subagent background turns (internal tier ids / bare tier names / no model).
-        // Forwarded to Google these burn quota and fail with 429 even when every visible
-        // selection is a custom model (#14). Opt-in: only agent-models.json enables it, so
-        // a setup that merely saved a custom model keeps today's behaviour. Main-session
-        // turns and explicit native selections fall through to Google untouched.
-        if (agentMap) {
-          const systemText = JSON.stringify(reqJson.systemInstruction || innerBody.systemInstruction || '');
-          const decision = resolveBackgroundRequest({ rawModel: modelName, systemText, labels, customModels, agentMap });
-          if (decision.route === 'custom' && decision.model) {
-            log.info(`[Proxy] Routing background request ${modelName ? `"${modelName}"` : '(no model)'} to ${decision.model.displayName}: ${decision.reason}`);
-            const isStream = req.url!.includes('streamGenerateContent') || req.url!.includes('alt=sse');
+          if (decision.route === 'custom' && decision.model && (!matched || decision.matched)) {
+            log.info(`[Proxy] Routing background request to ${decision.model.displayName}: ${decision.reason}`);
             handleCustomModelRequest(res, decision.model, innerBody as GeminiRequestBody, isStream, 0, decision.contextReserve ?? 0);
             return;
           }
-          if (decision.route === 'google') {
-            log.info(`[Proxy] Forwarding background request upstream per agent-models.json: ${decision.reason}`);
+          if (decision.route === 'google' && decision.googleModel) {
+            proxyToGoogle(req, res, rewriteGoogleRequestModel(reqJson, decision.googleModel));
+            return;
           }
+          if (matched && decision.route === 'google' && decision.matched) {
+            log.warn(`[Proxy] Google cannot use the inherited custom model. Keeping "${matched.displayName}". Use "google:<model_id>" to target a Google model.`);
+          }
+        }
+        if (matched) {
+          handleCustomModelRequest(res, matched, innerBody as GeminiRequestBody, isStream);
+          return;
         }
       } catch (err) { log.error('[Proxy] Parse error:', err); }
     }

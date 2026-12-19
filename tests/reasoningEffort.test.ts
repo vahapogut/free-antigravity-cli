@@ -4,6 +4,7 @@ import * as path from 'path';
 import { CustomModel, toSlug } from '../src/proxy/modelIdentity';
 import { validateCustomModel } from '../src/schemaValidator';
 import { startProxy, stopProxy } from '../src/proxy';
+import { stopCleanupInterval } from '../src/proxy/shared';
 
 describe('reasoningEffort model identity & validation', () => {
   const base: CustomModel = {
@@ -164,7 +165,8 @@ describe('proxy reasoningEffort request translation', () => {
   });
 
   afterAll(async () => {
-    stopProxy();
+    await stopProxy();
+    stopCleanupInterval();
     await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
     try {
       fs.rmSync(modelsPath, { force: true });

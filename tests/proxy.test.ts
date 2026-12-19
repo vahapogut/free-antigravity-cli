@@ -34,7 +34,7 @@ jest.mock('https', () => {
       }
       return {
         on: () => {},
-        write: () => {},
+        write: jest.fn(),
         end: () => {},
         setTimeout: () => {},
         destroy: () => {}
@@ -131,6 +131,20 @@ describe('Proxy Server Integration', () => {
       const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(subTurn('gemini-4-hydrogen-tiered-high'));
       expect(res.status).toBe(200);
       expect(upstreamRequests().some((u) => u.includes('googleapis.com'))).toBe(true);
+    });
+
+    test.each(['google', 'native'])('routes inherited custom IDs to a specific %s model', async (prefix) => {
+      const model = 'gemini-4-hydrogen-medium';
+      fs.writeFileSync(agentModelsPath, JSON.stringify({ research: prefix + ':' + model }));
+      const turn = subTurn('custom-gpt-4o');
+      const res = await request.post('/v1internal:streamGenerateContent?alt=sse').send(turn);
+      expect(res.status).toBe(200);
+      expect(upstreamRequests()).toEqual([expect.stringContaining('googleapis.com')]);
+      const mock = (https.request as unknown as jest.Mock).mock;
+      const body = mock.results[0].value.write.mock.calls[0][0];
+      expect(JSON.parse(body.toString())).toEqual({ ...turn, model });
+      expect(mock.calls[0][1].headers['content-length']).toBe(String(body.length));
+      expect(mock.calls[0][1].headers['transfer-encoding']).toBeUndefined();
     });
 
     test('routes an opted-in subagent (tiered id) to the custom model, not Google', async () => {

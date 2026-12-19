@@ -47,6 +47,8 @@ export type AgentModelEntry = string | AgentModelObjectEntry;
 export interface BackgroundRoutingDecision {
   route: 'custom' | 'google' | 'passthrough';
   model?: CustomModel;
+  /** Specific upstream Google model id when agent-models.json uses "google:<model_id>" or "native:<model_id>". */
+  googleModel?: string;
   contextReserve?: number;
   /** True when an explicit key in agent-models.json matched (false on the unmapped customModels[0] fallback). */
   matched?: boolean;
@@ -62,6 +64,23 @@ export interface RequestLabels {
 
 /** Keys of agent-models.json that steer interception off to Google. */
 const GOOGLE_VALUES = new Set(['google', 'native']);
+
+/** Parses "google" / "native" (passthrough) or "google:<model_id>" / "native:<model_id>" (targeted upstream model). */
+export function parseGoogleTarget(target: string): { isGoogle: boolean; googleModel?: string } {
+  const trimmed = target.trim();
+  const lower = trimmed.toLowerCase();
+  if (GOOGLE_VALUES.has(lower)) {
+    return { isGoogle: true };
+  }
+  const match = /^(?:google|native):(.+)$/i.exec(trimmed);
+  if (match) {
+    const modelId = match[1].trim();
+    if (modelId) {
+      return { isGoogle: true, googleModel: modelId };
+    }
+  }
+  return { isGoogle: false };
+}
 
 /** Tier aliases accepted by agy agent frontmatter and used for background turns. */
 const TIER_KEYS = ['flash_lite', 'flash', 'pro'];
@@ -223,11 +242,17 @@ export function resolveBackgroundRequest(opts: ResolveBackgroundOptions): Backgr
         log.warn(`[Proxy] agent-models.json entry "${key}" has invalid contextReserve; ignoring the reserve.`);
       }
     }
-    if (GOOGLE_VALUES.has(target.trim().toLowerCase())) {
+    const googleTarget = parseGoogleTarget(target);
+    if (googleTarget.isGoogle) {
       if (reserve > 0) {
         log.warn(`[Proxy] agent-models.json entry "${key}" sets contextReserve on "${target}"; ignoring reserve on Google passthrough.`);
       }
-      return { route: 'google', matched: true, reason: `agent-models.json maps "${key}" to ${target}` };
+      return {
+        route: 'google',
+        matched: true,
+        ...(googleTarget.googleModel ? { googleModel: googleTarget.googleModel } : {}),
+        reason: `agent-models.json maps "${key}" to ${target}`,
+      };
     }
     const mapped = resolveCustomModelByName(customModels, target);
     if (mapped) {

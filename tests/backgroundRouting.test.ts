@@ -5,13 +5,15 @@ import {
   isBackgroundModelId,
   detectSubagent,
   inferTierKey,
+  parseGoogleTarget,
   resolveCustomModelByName,
   resolveBackgroundRequest,
   loadAgentModelMap,
   getAgentModelsPath,
 } from '../src/proxy/backgroundRouting';
 import { CustomModel, generateModelPlaceholderId, toSlug } from '../src/proxy/modelIdentity';
-import { startProxy, stopProxy } from '../src/proxy';
+import { rewriteGoogleRequestModel, startProxy, stopProxy } from '../src/proxy';
+import { stopCleanupInterval } from '../src/proxy/shared';
 
 // tests/setup-env.ts points FREE_ANTIGRAVITY_HOME at a fresh temp dir per file.
 const fast: CustomModel = {
@@ -244,6 +246,46 @@ describe('resolveBackgroundRequest', () => {
       agentMap: { flash: 'google' },
     });
     expect(d.route).toBe('google');
+    expect(d.googleModel).toBeUndefined();
+  });
+
+  test('"google:<model_id>" and "native:<model_id>" target a specific upstream Google model', () => {
+    expect(parseGoogleTarget('google')).toEqual({ isGoogle: true });
+    expect(parseGoogleTarget('native')).toEqual({ isGoogle: true });
+    expect(parseGoogleTarget('google:gemini-3.8-flash-medium')).toEqual({
+      isGoogle: true,
+      googleModel: 'gemini-3.8-flash-medium',
+    });
+    expect(parseGoogleTarget('NATIVE: gemini-4-neon-medium ')).toEqual({
+      isGoogle: true,
+      googleModel: 'gemini-4-neon-medium',
+    });
+    expect(parseGoogleTarget('google:')).toEqual({ isGoogle: false });
+    expect(parseGoogleTarget('Fast Model')).toEqual({ isGoogle: false });
+
+    const d = resolveBackgroundRequest({
+      rawModel: 'gemini-4-neon-medium',
+      labels: subLabels,
+      customModels: models,
+      agentMap: { research: 'google:gemini-3.8-flash-medium' },
+    });
+    expect(d.route).toBe('google');
+    expect(d.googleModel).toBe('gemini-3.8-flash-medium');
+  });
+
+  test('rewriteGoogleRequestModel replaces only the top-level model field', () => {
+    const original = {
+      model: 'custom-org-opus-high',
+      request: {
+        contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+        labels: { subagent_type: 'research', parent_cascade_id: 'root' },
+      },
+    };
+    const buf = rewriteGoogleRequestModel(original, 'gemini-3.8-flash-medium');
+    const parsed = JSON.parse(buf.toString('utf-8')) as typeof original;
+    expect(parsed.model).toBe('gemini-3.8-flash-medium');
+    expect(parsed.request).toEqual(original.request);
+    expect(original.model).toBe('custom-org-opus-high');
   });
 
   test('a mapping to an unknown model falls back to the default with a reason', () => {
@@ -383,7 +425,8 @@ describe('proxy subagent routing when main session uses a custom model', () => {
   });
 
   afterAll(async () => {
-    stopProxy();
+    await stopProxy();
+    stopCleanupInterval();
     await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
     try {
       fs.rmSync(agentModelsPath, { force: true });
