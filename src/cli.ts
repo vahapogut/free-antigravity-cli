@@ -13,6 +13,8 @@ import { checkAgyCompatibility } from './manifest';
 import { launchAgy, readAgyVersion, locateAgy } from './agy';
 import { ensureAgyPatched, restoreAgy } from './agyPatch';
 import { routeCommand, ModelsSubcommand } from './commands';
+import { logToFile } from './logger';
+import { getProxyLogPath } from './paths';
 
 /** The agy binary to use, or null after printing why there is none to use. */
 function getAgyBin(): string | null {
@@ -82,13 +84,28 @@ async function startAndDelegate(agyArgs: string[]): Promise<void> {
   const port = await ensureProxy();
   console.error(`Starting proxy... ready (port ${port})\n`);
 
+  // agy draws on this terminal until it exits. A program that reads stderr keeps getting the
+  // messages there.
+  const logPath = getProxyLogPath();
+  let backToTerminal = () => 0;
+  if (process.stderr.isTTY) {
+    if (process.env.ANTIGRAVITY_DEBUG === 'true') console.error(`Proxy messages go to ${logPath}\n`);
+    backToTerminal = logToFile(logPath);
+  }
   const child = launchAgy(agyBin, agyArgs);
   child.on('error', async (error) => {
     console.error(`[Error] Could not start agy: ${error.message}`);
     await stopProxy();
     process.exit(1);
   });
-  child.on('exit', async (code) => { await stopProxy(); process.exit(code || 0); });
+  child.on('exit', async (code) => {
+    const problems = backToTerminal();
+    if (problems > 0) {
+      console.error(`[Warn] The proxy logged ${problems} problem${problems === 1 ? '' : 's'} while agy was running: ${logPath}`);
+    }
+    await stopProxy();
+    process.exit(code || 0);
+  });
   process.on('SIGINT', async () => { child.kill(); await stopProxy(); process.exit(0); });
 }
 

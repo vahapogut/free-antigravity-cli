@@ -14,3 +14,8 @@ export function getConfigDir(): string {
 export function getModelsPath(): string {
   return path.join(getConfigDir(), 'models.json');
 }
+
+/** What the proxy reported while agy was on the terminal. */
+export function getProxyLogPath(): string {
+  return path.join(getConfigDir(), 'proxy.log');
+}

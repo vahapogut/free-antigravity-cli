@@ -4,6 +4,7 @@
  */
 import * as fs from 'fs';
 import { encryptString, decryptString, needsProtection } from './crypto';
+import { log } from './logger';
 import { getConfigDir, getModelsPath } from './paths';
 
 export { getConfigDir, getModelsPath };
@@ -56,7 +57,7 @@ export function loadModels(): CustomModelEntry[] {
     const parsed = JSON.parse(fs.readFileSync(getModelsPath(), 'utf-8')) as { models?: CustomModelEntry[] };
     stored = Array.isArray(parsed.models) ? parsed.models : [];
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') reportOnce(`Failed to load models: ${(e as Error).message}`);
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') reportOnce(log.error, `Failed to load models: ${(e as Error).message}`);
     return [];
   }
 
@@ -73,18 +74,18 @@ export function loadModels(): CustomModelEntry[] {
     try {
       writeModelsFile(protect(models));
     } catch (e) {
-      reportOnce(`[Warn] Could not re-encrypt saved API keys: ${(e as Error).message}`);
+      reportOnce(log.warn, `Could not re-encrypt saved API keys: ${(e as Error).message}`);
     }
   }
   return models;
 }
 
 const reported = new Set<string>();
-/** The proxy loads the models on every request while agy owns the terminal, so a problem is printed once. */
-function reportOnce(message: string): void {
+/** The proxy loads the models on every request, so a problem is reported once. */
+function reportOnce(report: (message: string) => void, message: string): void {
   if (reported.has(message)) return;
   reported.add(message);
-  console.error(message);
+  report(message);
 }
 
 export function saveModels(models: CustomModelEntry[]): void {
