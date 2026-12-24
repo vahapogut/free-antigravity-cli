@@ -12,6 +12,7 @@ jest.mock('https', () => {
       const mockResponse = {
         statusCode: 200,
         headers: { 'content-type': 'application/json' },
+        on: () => {},
         pipe: (dest: http.ServerResponse) => {
           dest.end('{"source":"fixture-google"}');
         },
