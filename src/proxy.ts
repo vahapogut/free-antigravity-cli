@@ -77,6 +77,18 @@ export function loadCustomModels(): CustomModel[] {
   return validModels;
 }
 
+// --- Broken Connections ---
+
+/**
+ * Calls `onCutOff` when a response stops before it is complete. The request emits an error only for
+ * a connection that was reset, not for one the server closed.
+ */
+function whenCutOff(message: http.IncomingMessage, onCutOff: (err: Error) => void): void {
+  message.on('close', () => {
+    if (!message.complete) onCutOff(new Error('The connection was closed before the response was complete'));
+  });
+}
+
 // --- Google Proxy ---
 
 export function rewriteGoogleRequestModel(reqJson: Record<string, unknown>, googleModel: string): Buffer {
@@ -98,7 +110,21 @@ function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqB
 
   const options: https.RequestOptions = { method: req.method, headers: headers as Record<string, string> };
 
+  const fail = (err: Error) => {
+    // Already answered, or agy cancelled the request.
+    if (res.writableEnded || res.destroyed) return;
+    log.error('[Proxy] Google Forwarding Error:', err);
+    if (res.headersSent) {
+      // Ending the response normally would pass half an answer off as a complete one.
+      res.destroy();
+      return;
+    }
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Proxy forwarding failed: ' + err.message } }));
+  };
+
   const proxyReq = https.request(parsedUrl, options, (proxyRes) => {
+    whenCutOff(proxyRes, fail);
     proxyReq.setTimeout(60_000, () => {
       proxyReq.destroy();
       if (!res.headersSent) {
@@ -111,11 +137,7 @@ function proxyToGoogle(req: http.IncomingMessage, res: http.ServerResponse, reqB
     proxyRes.pipe(res);
   });
 
-  proxyReq.on('error', (err) => {
-    log.error('[Proxy] Google Forwarding Error:', err);
-    res.writeHead(500, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: 'Proxy forwarding failed: ' + err.message } }));
-  });
+  proxyReq.on('error', fail);
 
   if (reqBody) proxyReq.write(reqBody);
   proxyReq.end();
@@ -189,14 +211,32 @@ function handleCustomModelRequest(
 
   log.info(`[Proxy] Routing ${model.name} → ${model.provider} (${isStream ? 'stream' : 'non-stream'})${retryCount > 0 ? ` retry ${retryCount}` : ''}`);
 
+  // Each attempt has one outcome: an answer, a retry or an error. A broken connection can report
+  // itself more than once: as a timeout, a request error and a cut-off response.
+  let settled = false;
+  const failAttempt = (status: number, message: string, err?: Error) => {
+    if (settled) return;
+    settled = true;
+    // agy cancelled the request.
+    if (res.destroyed) return;
+    log.error('[Proxy] Custom Model Request Error:', err ?? message);
+    if (res.headersSent) {
+      // agy has part of this answer already; another attempt would append a second one.
+      res.destroy();
+      return;
+    }
+    if (retryCount < MAX_RETRIES) {
+      setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * (retryCount + 1));
+      return;
+    }
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message } }));
+  };
+  const failConnection = (err: Error) => failAttempt(502, 'Custom model request failed: ' + err.message, err);
+
   const request = client.request(url, options, (apiRes) => {
-    apiRes.on('error', (err) => {
-      log.error(`[Proxy] Upstream error for ${model.name}:`, err.message);
-      if (!res.headersSent) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'Upstream error: ' + err.message } }));
-      }
-    });
+    apiRes.on('end', () => { settled = true; });
+    whenCutOff(apiRes, failConnection);
 
     if (isStream) {
       if (apiRes.statusCode! >= 400) {
@@ -322,28 +362,11 @@ function handleCustomModelRequest(
   });
 
   request.setTimeout(REQUEST_TIMEOUT_MS, () => {
+    failAttempt(504, `Request timeout after ${REQUEST_TIMEOUT_MS / 1000}s`);
     request.destroy();
-    if (retryCount < MAX_RETRIES) {
-      setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * (retryCount + 1));
-      return;
-    }
-    if (!res.headersSent) {
-      res.writeHead(504, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: `Request timeout after ${REQUEST_TIMEOUT_MS / 1000}s` } }));
-    }
   });
 
-  request.on('error', (err) => {
-    log.error('[Proxy] Custom Model Request Error:', err);
-    if (retryCount < MAX_RETRIES) {
-      setTimeout(() => handleCustomModelRequest(res, model, geminiBody, isStream, retryCount + 1, contextReserve), 1000 * (retryCount + 1));
-      return;
-    }
-    if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'Custom model request failed: ' + err.message } }));
-    }
-  });
+  request.on('error', failConnection);
 
   request.write(JSON.stringify(payload));
   request.end();
@@ -437,7 +460,19 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
       delete fwdHeaders['keep-alive'];
       delete fwdHeaders['accept-encoding'];
 
+      // Without Google's list agy still gets the custom models.
+      const answerWithCustomModels = (err: Error) => {
+        if (res.headersSent || res.destroyed) return;
+        log.error('[Proxy] fetchAvailableModels forward error:', err);
+        const customModels = loadCustomModels();
+        const mappedCustom: Record<string, unknown> = {};
+        customModels.forEach((m) => { mappedCustom[toSlug(m)] = { displayName: m.displayName, maxTokens: 1048576, maxOutputTokens: m.maxOutputTokens ?? 4096, model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: mappedCustom }));
+      };
+
       const googleReq = https.request(new URL(req.url!, targetUrl), { method: req.method, headers: fwdHeaders as Record<string, string> }, (googleRes) => {
+        whenCutOff(googleRes, answerWithCustomModels);
         googleReq.setTimeout(30_000, () => { googleReq.destroy(); if (!res.headersSent) { res.writeHead(200); res.end(JSON.stringify({ models: {} })); } });
 
         let googleBody = '';
@@ -519,14 +554,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
           }
         });
       });
-      googleReq.on('error', (err) => {
-        log.error('[Proxy] fetchAvailableModels forward error:', err);
-        const customModels = loadCustomModels();
-        const mappedCustom: Record<string, unknown> = {};
-        customModels.forEach((m) => { mappedCustom[toSlug(m)] = { displayName: m.displayName, maxTokens: 1048576, maxOutputTokens: m.maxOutputTokens ?? 4096, model: generateModelPlaceholderId(m), apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', modelProvider: 'MODEL_PROVIDER_GOOGLE' }; });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ models: mappedCustom }));
-      });
+      googleReq.on('error', answerWithCustomModels);
       if (fullBody.length > 0) googleReq.write(fullBody);
       googleReq.end();
       return;
@@ -540,7 +568,13 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
       mdlHeaders['host'] = 'generativelanguage.googleapis.com';
       delete mdlHeaders['connection'];
 
+      const fail = () => {
+        if (res.headersSent) return;
+        res.writeHead(502);
+        res.end();
+      };
       const googleReq = https.request(new URL(req.url!, targetUrl), { method: 'GET', headers: mdlHeaders as Record<string, string> }, (googleRes) => {
+        whenCutOff(googleRes, fail);
         let body = '';
         googleRes.on('data', (chunk) => (body += chunk));
         googleRes.on('end', () => {
@@ -557,7 +591,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse, maxB
           }
         });
       });
-      googleReq.on('error', () => { res.writeHead(502); res.end(); });
+      googleReq.on('error', fail);
       googleReq.end();
       return;
     }

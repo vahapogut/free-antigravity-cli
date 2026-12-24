@@ -8,6 +8,8 @@
 
 Use **OpenAI, Anthropic, Ollama, OpenRouter, Google AI Studio, and any OpenAI-compatible provider** alongside Gemini models — all through the native `agy` CLI experience.
 
+> **What "free" means:** the tool is open source and costs nothing. It does not come with free model access. Custom models use your own API key at your provider's prices, or a model you run yourself with Ollama. Gemini models use the quota of the Google account you are signed in with.
+
 <p align="center">
   <img src="free-antigravity-image.png" alt="Free Antigravity CLI Demo" width="800"/>
 </p>
@@ -102,7 +104,7 @@ antigravity help                         Show this help
 `antigravity models list|add|remove|import` still works as the older name for `custom-models`.
 
 ### Options
-* **`--verbose` / `--debug`**: Can be passed to any command to enable proxy request logging for troubleshooting. Credentials (the `Authorization` header, API keys) are not printed.
+* **`--verbose` / `--debug`**: Can be passed to any command to enable proxy request logging for troubleshooting. Credentials (the `Authorization` header, API keys) are not printed. While `agy` is on the terminal, the messages go to [`proxy.log`](#troubleshooting) instead.
 
 Any arguments not listed above are passed directly to the `agy` CLI. That includes `agy`'s own `models` command: `antigravity models` lists the models agy sees, custom ones included. To pass an argument that the wrapper would otherwise handle itself, put it after `--`:
 
@@ -432,6 +434,12 @@ taskkill //F //IM agy.exe
 # macOS/Linux
 pkill agy
 ```
+
+**"The proxy logged 3 problems while agy was running"**
+
+`agy` draws on the whole terminal, so the proxy does not print there while `agy` runs. Its warnings and errors go to `proxy.log` in the config directory (`~/.free-antigravity/proxy.log`), and the wrapper names the file once `agy` has exited. For example, `getaddrinfo ENOTFOUND daily-cloudcode-pa.googleapis.com` in it means that Google could not be reached, usually because there was no internet connection.
+
+At about 1 MB the file is renamed to `proxy.log.1`, which replaces the previous one. If you redirect stderr (`antigravity 2> errors.txt`), the messages go there instead of `proxy.log`.
 
 **"Could not patch agy" / "The patched agy did not start"**
 
