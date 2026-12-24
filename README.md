@@ -8,6 +8,8 @@
 
 Use **OpenAI, Anthropic, Ollama, OpenRouter, Google AI Studio, and any OpenAI-compatible provider** alongside Gemini models — all through the native `agy` CLI experience.
 
+> **What "free" means:** the tool is open source and costs nothing. It does not come with free model access. Custom models use your own API key at your provider's prices, or a model you run yourself with Ollama. Gemini models use the quota of the Google account you are signed in with.
+
 <p align="center">
   <img src="free-antigravity-image.png" alt="Free Antigravity CLI Demo" width="800"/>
 </p>
